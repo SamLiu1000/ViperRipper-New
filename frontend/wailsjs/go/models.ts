@@ -239,6 +239,7 @@ export namespace settings {
 	    winY: number;
 	    winW: number;
 	    winH: number;
+	    winMax: boolean;
 	    sortCol: number;
 	    sortDir: number;
 	    threadSortCol: number;
@@ -284,6 +285,7 @@ export namespace settings {
 	        this.winY = source["winY"];
 	        this.winW = source["winW"];
 	        this.winH = source["winH"];
+	        this.winMax = source["winMax"];
 	        this.sortCol = source["sortCol"];
 	        this.sortDir = source["sortDir"];
 	        this.threadSortCol = source["threadSortCol"];
@@ -361,6 +363,7 @@ export namespace store {
 	    dirName: string;
 	    forum: string;
 	    mark: string;
+	    pvImgId: number;
 	    status: string;
 	    createdAt: string;
 	    downloadedAt: string;
@@ -385,6 +388,7 @@ export namespace store {
 	        this.dirName = source["dirName"];
 	        this.forum = source["forum"];
 	        this.mark = source["mark"];
+	        this.pvImgId = source["pvImgId"];
 	        this.status = source["status"];
 	        this.createdAt = source["createdAt"];
 	        this.downloadedAt = source["downloadedAt"];
@@ -404,6 +408,7 @@ export namespace store {
 	    createdAt: string;
 	    scanned: number;
 	    mark: string;
+	    thumbUrl: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Thread(source);
@@ -421,6 +426,7 @@ export namespace store {
 	        this.createdAt = source["createdAt"];
 	        this.scanned = source["scanned"];
 	        this.mark = source["mark"];
+	        this.thumbUrl = source["thumbUrl"];
 	    }
 	}
 

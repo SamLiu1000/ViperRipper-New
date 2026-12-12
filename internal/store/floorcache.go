@@ -85,6 +85,32 @@ func (s *Store) DeleteFloorCache(rowID int64) error {
 	return err
 }
 
+// LoadFloorPicks 取某个主题下"手动换过的楼层缩略图"选择：post_id -> 图片下标。
+// 楼层缓存重抓（images 更新）后下标可能越界，调用方需要自己兜底。
+func (s *Store) LoadFloorPicks(rowID int64) map[int64]int {
+	out := map[int64]int{}
+	rows, err := s.db.Query(`SELECT post_id,idx FROM floor_pick WHERE row_id=?`, rowID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid int64
+		var idx int
+		if rows.Scan(&pid, &idx) == nil {
+			out[pid] = idx
+		}
+	}
+	return out
+}
+
+// SetFloorPick 记住某层选中的缩略图下标（楼层 images 数组里的位置）。
+func (s *Store) SetFloorPick(rowID, postID int64, idx int) error {
+	_, err := s.db.Exec(`INSERT INTO floor_pick(row_id,post_id,idx) VALUES(?,?,?)
+		ON CONFLICT(row_id,post_id) DO UPDATE SET idx=excluded.idx`, rowID, postID, idx)
+	return err
+}
+
 func boolInt(b bool) int {
 	if b {
 		return 1

@@ -26,8 +26,10 @@
     sel: [],              // selected post row ids
     selThread: 0,         // selected thread row id
     ctxPost: 0,           // 右键/“更多”指向的帖子行（单条菜单项的目标）
-    cfHost: '',           // 需要人机验证的域名
-    cfURL: '',            // 触发验证的那条链接（打开的初始页）
+    cfHost: '',           // 最近一次需要人机验证的域名
+    cfURL: '',            // 最近一次的触发链接（打开的初始页）
+    cfPending: {},        // 还等着验证的域名集合（host -> true）
+    cfURLs: {},           // host -> 触发链接
     images: {},           // postRowId -> [images]
     curPost: 0,           // post shown in General/Photo/preview
     running: {},          // postRowId -> true
@@ -46,6 +48,7 @@
     floorThread: 0,
     floorChecked: {},
     floorTotal: 0,        // 后端已知楼层总数（含尚未放行的）
+    floorQuery: '',       // 楼层搜索框的筛选词（只筛列表显示，不改勾选状态）
     previewPost: 0,       // 右侧预览当前显示的是哪个帖子的图
     previewImgId: 0,      // 右侧预览当前显示的图片 id
     followPost: 0,        // 没有选中帖子时，右侧信息栏跟随的这个正在下载的帖子
@@ -86,48 +89,87 @@
     } catch (e) {}
   }
 
-  // ---------- 任务完成提示音 ----------
-  // WebAudio 双音（A5 → D6，上行小三度）+ 淡出包络，听感比单音蜂鸣清楚，
-  // 也不会在结尾“咔”一声。两个必须注意的点：
+  // ---------- 提示音 ----------
+  // 两种声音，都不用打包音频文件：
+  //   · 添加条目（论坛 vr: 按钮）= 上行双音 A5 → D6，清脆的"叮咚"；
+  //   · 下载完成 = 微波炉那种"叮"，单次金属敲击、基频低一档、余音更长。
+  // 两个必须注意的点：
   //  1) WebView2 有自动播放限制，AudioContext 在用户交互前是 suspended 的，
   //     必须在 resume() 完成之后才创建振荡器，否则第一次（往往就是最关键的
   //     那一次）没有声音；
   //  2) 万一音频上下文拿不到、或被策略拒绝，退回系统提示音（后端 MessageBeep），
-  //     保证“响了”这件事不依赖 webview 的音频策略。
-  var doneAudio = { ctx: null, tried: false };
-  function playDoneSound() {
-    function fallback() {
-      try { if (App().BeepDone) App().BeepDone(); } catch (e) {}
-    }
+  //     保证"响了"这件事不依赖 webview 的音频策略。
+  var soundAudio = { ctx: null };
+  function withAudioCtx(fallback, run) {
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) { fallback(); return; }
     var ac;
-    try { ac = doneAudio.ctx || (doneAudio.ctx = new AC()); } catch (e) { fallback(); return; }
-    function chime() {
-      try {
-        var t0 = ac.currentTime + 0.02;
-        [[880, 0], [1174.66, 0.17]].forEach(function (p) {
-          var o = ac.createOscillator(), g = ac.createGain();
-          var start = t0 + p[1], end = start + 0.34;
-          o.type = 'sine';
-          o.frequency.value = p[0];
-          g.gain.setValueAtTime(0.0001, start);
-          g.gain.exponentialRampToValueAtTime(0.25, start + 0.02);
-          g.gain.exponentialRampToValueAtTime(0.0001, end);
-          o.connect(g); g.connect(ac.destination);
-          o.start(start); o.stop(end + 0.03);
-        });
-      } catch (e) { fallback(); }
-    }
+    try { ac = soundAudio.ctx || (soundAudio.ctx = new AC()); } catch (e) { fallback(); return; }
+    var go = function () { try { run(ac); } catch (e) { fallback(); } };
     if (ac.state === 'suspended') {
       var pr = null;
       try { pr = ac.resume(); } catch (e) {}
-      if (pr && pr.then) pr.then(chime, fallback);
-      else chime();
+      if (pr && pr.then) pr.then(go, fallback);
+      else go();
       return;
     }
-    if (ac.state === 'closed') { doneAudio.ctx = null; fallback(); return; }
-    chime();
+    if (ac.state === 'closed') { soundAudio.ctx = null; fallback(); return; }
+    go();
+  }
+  function beepFallback() {
+    try { if (App().BeepDone) App().BeepDone(); } catch (e) {}
+  }
+
+  // strike 敲一下"钟"：基频 + 若干分音（f=倍频，g=相对音量，d=衰减时长秒）。
+  // 起音 8ms、指数衰减：短促的金属撞击感，没有正弦长音的"嘟"味。
+  function strike(ac, f0, partials, gain) {
+    var t0 = ac.currentTime + 0.02;
+    var master = ac.createGain();
+    master.gain.value = gain == null ? 1 : gain;
+    master.connect(ac.destination);
+    partials.forEach(function (p) {
+      var o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.value = f0 * p.f;
+      var end = t0 + p.d;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(p.g, t0 + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, end);
+      o.connect(g); g.connect(master);
+      o.start(t0); o.stop(end + 0.02);
+    });
+  }
+
+  // 下载完成：微波炉"叮"。基频 587Hz（D5）——比原来双音的 880/1174Hz 明显低，
+  // 分音按钟体的非谐比例排（2 / 2.4 / 3 倍），高倍那个衰减很快，只留一点
+  // 金属颗粒感；主音余音 0.95s，像微波炉响完那一声。
+  function playDoneSound() {
+    withAudioCtx(beepFallback, function (ac) {
+      strike(ac, 587.33, [
+        { f: 1, g: 0.30, d: 0.95 },
+        { f: 2, g: 0.10, d: 0.50 },
+        { f: 2.4, g: 0.05, d: 0.20 },
+        { f: 3, g: 0.03, d: 0.28 }
+      ], 0.85);
+    });
+  }
+
+  // 添加条目：原来的上行双音（A5 → D6）+ 淡出包络，听感清楚，结尾不"咔"。
+  function playAddSound() {
+    withAudioCtx(beepFallback, function (ac) {
+      var t0 = ac.currentTime + 0.02;
+      [[880, 0], [1174.66, 0.17]].forEach(function (p) {
+        var o = ac.createOscillator(), g = ac.createGain();
+        var start = t0 + p[1], end = start + 0.34;
+        o.type = 'sine';
+        o.frequency.value = p[0];
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(0.25, start + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, end);
+        o.connect(g); g.connect(ac.destination);
+        o.start(start); o.stop(end + 0.03);
+      });
+    });
   }
 
   // ---------- status bar ----------
@@ -135,6 +177,12 @@
     if (p.status === 'downloading') {
       var pct = p.total > 0 ? Math.round((p.done + p.failed) / p.total * 100) : 0;
       return { w: pct, t: pct + '%' };
+    }
+    if (p.status === 'queued') {
+      // 点了开始，但还在等并发槽位（设置里的"同时下载帖子数"）：
+      // 这时候一张图都还没开始抓，显示"未开始"会让人以为点了没反应
+      var pctq = p.total > 0 ? Math.round((p.done + p.failed) / p.total * 100) : 0;
+      return { w: pctq, t: '队列中' };
     }
     if (p.status === 'paused') {
       var pct2 = p.total > 0 ? Math.round((p.done + p.failed) / p.total * 100) : 0;
@@ -178,6 +226,7 @@
     var s = p.status;
     if (s === 'done') return 4;
     if (s === 'downloading') return 3;
+    if (s === 'queued') return 2.5; // 已点开始、等并发槽位：排在已暂停之上
     if (s === 'paused') return 2;
     if (s === 'error') return 1;
     return 0;
@@ -203,38 +252,48 @@
     return b;
   }
 
+  // threadStatusOf 主题（黄色行）的进度与状态文案。行渲染和"原地刷新"
+  // 共用一份，避免两处规则漂移。
+  function threadStatusOf(t) {
+    var m = threadMeta(t);
+    // 进度条显示图片级百分比（所有已加入楼层的已完成图片 / 总图片），
+    // 不用进管理列表就能看到下载进度；无图片统计时退回楼层完成度
+    var pct;
+    if (m.sumTotal > 0) pct = Math.round(m.sumDone / m.sumTotal * 100);
+    else pct = m.joined > 0 ? Math.round(m.done / m.joined * 100) : 0;
+    // 状态条只显示：未开始 / 队列中 / 下载中 / 已暂停 / 已完成 / N 个链接失效
+    var txt = '', dl = false;
+    if (m.joined > 0) {
+      var errN = 0, dlN = 0, qN = 0;
+      m.floors.forEach(function (p) {
+        if (p.status === 'error') errN++;
+        else if (p.status === 'downloading') dlN++;
+        else if (p.status === 'queued') qN++;
+      });
+      // 刚点开始、状态还没落库时，用运行表兜底，避免“在跑却不发光”
+      var anyRun = m.floors.some(function (p) { return state.running && state.running[p.id]; });
+      dl = dlN > 0 || anyRun;
+      if (m.done === m.joined) { txt = '已完成'; dl = false; }
+      else if (errN > 0 && m.done + errN === m.joined) { txt = errN + ' 个链接失效'; dl = false; }
+      else if (dl) txt = '下载中';
+      else if (qN > 0) txt = '队列中';
+      else txt = m.floors.every(function (p) { return p.status === 'ready'; }) ? '未开始' : '已暂停';
+    }
+    return { pct: pct, txt: txt, dl: dl, m: m };
+  }
+
   function threadRow(t, manage) {
     var m = threadMeta(t);
+    var st = threadStatusOf(t);
     var row = document.createElement('div');
     // 管理视图里主题行钉在表头下面（class 决定 position: sticky），
     // 滚动楼层列表时不跟着滚走
     row.className = 'gv-row gv-row-thread' + (manage ? ' gv-pinned' : '');
     row.setAttribute('data-tid', t.id);
     if (t.mark) row.setAttribute('data-mark', t.mark); // 用户标记颜色
-    // 进度条显示图片级百分比（所有已加入楼层的已完成图片 / 总图片），
-    // 不用进管理列表就能看到下载进度；无图片统计时退回楼层完成度
-    var pct;
-    if (m.sumTotal > 0) pct = Math.round(m.sumDone / m.sumTotal * 100);
-    else pct = m.joined > 0 ? Math.round(m.done / m.joined * 100) : 0;
+    var pct = st.pct, stTxt = st.txt, isDl = st.dl;
     // Progress 三段：已完成楼层 / 已选择楼层 / 有图片的楼层总数（无信息时全 0）
     var totalFloors = t.postCount || 0;
-    // 状态条只显示五种：未开始 / 下载中 / 已暂停 / 已完成 / N 个链接失效
-    var stTxt = '';
-    var isDl = false; // 下载中 → 状态条加发光（CSS 动画）
-    if (m.joined > 0) {
-      var errN = 0, dlN = 0;
-      m.floors.forEach(function (p) {
-        if (p.status === 'error') errN++;
-        else if (p.status === 'downloading') dlN++;
-      });
-      // 刚点开始、状态还没落库时，用运行表兜底，避免“在跑却不发光”
-      var anyRun = m.floors.some(function (p) { return state.running && state.running[p.id]; });
-      isDl = dlN > 0 || anyRun;
-      if (m.done === m.joined) { stTxt = '已完成'; isDl = false; }
-      else if (errN > 0 && m.done + errN === m.joined) { stTxt = errN + ' 个链接失效'; isDl = false; }
-      else if (isDl) stTxt = '下载中';
-      else stTxt = m.floors.every(function (p) { return p.status === 'ready'; }) ? '未开始' : '已暂停';
-    }
     row.innerHTML =
       '<span class="gv-name">' + esc(t.title) + '</span>' +
       '<span class="gv-cnt">—</span>' +
@@ -258,6 +317,14 @@
       });
     }
     row.appendChild(act);
+    // 图片预览表头：主题行与普通行同款缩略格（绝对定位不占 grid 列），
+    // 取主题第一个已加入楼层的首图，src 由懒加载填
+    if (pvHeadOn()) {
+      var tpv = document.createElement('span');
+      tpv.className = 'gv-pvcell';
+      tpv.innerHTML = '<img draggable="false" alt="">';
+      row.appendChild(tpv);
+    }
     row.addEventListener('click', function () {
       if (!manage) {
         dlistScrollMem = $('gv-dlist').scrollTop;
@@ -266,6 +333,7 @@
         renderPosts(0);
       }
     });
+    row.addEventListener('dblclick', function () { openFloorPicker(t); });
     row.addEventListener('contextmenu', function (e) {
       e.preventDefault();
       state.selThread = t.id;
@@ -360,8 +428,10 @@
     // rebuilding rows resets scrollTop — keep it unless the caller pins a
     // value (entering/leaving the thread manage view swaps the row set)
     var keep = typeof restoreScroll === 'number' ? restoreScroll : list.scrollTop;
-    var rows = list.querySelectorAll('.gv-row');
-    rows.forEach(function (r) { r.remove(); });
+    // 不在这里删行：等下面的最终行序算出来，再决定"原地更新"还是"整表重建"。
+    // 下载时 posts:dirty 每 250ms 触发一次重绘，重建 DOM 会把预览缩略图的
+    // <img> 重新创建（新元素没 src → 重新拉一遍），表现就是预览列不停闪。
+    var oldRows = Array.prototype.slice.call(list.querySelectorAll('.gv-row'));
     var q = state.filter;
     var matchQ = function (s) { return !q || (s || '').toLowerCase().indexOf(q) !== -1; };
     // manage view header first; a stale viewThread (thread removed while
@@ -379,7 +449,6 @@
         keep = dlistScrollMem;
         syncSortView(false); // 回到普通列表，排序也换回普通列表那份
       } else {
-        list.appendChild(threadRow(mt, true));
         // 管理视图的楼层列表同样尊重表头排序：默认（未点击过表头，col=-1）
         // 按楼层号升序；Title/添加日期/Status 按对应字段和当前方向排；
         // 其余列对楼层无意义，退回楼层号。副键始终是楼层号，保证稳定。
@@ -414,18 +483,28 @@
           if (r === 0) r = (a.floorNo || 0) - (b.floorNo || 0);
           return fdir === 1 ? r : -r;
         });
-        var rowKeys = ['t' + mt.id], editRows = [list.lastChild];
+        var rowKeys = ['t' + mt.id];
         // 可见行序：shift 范围选择按屏幕上的顺序取。管理视图以前不设
         // visOrder，selectPost 会退回全局 state.posts 的顺序（跨主题），
         // 于是 shift 多选会选到别的主题的楼层甚至"没反应"。
         state.visOrder = mfl.map(function (p) { return p.id; });
-        mfl.forEach(function (p) {
-          list.appendChild(postRow(p, false));
-          editRows.push(list.lastChild);
-          rowKeys.push('p' + p.id);
-        });
-        // 连接管理视图里同样能批量勾选：连接行（黄色吸顶行）+ 它下面的楼层
-        applyEditMode(list, editRows, rowKeys);
+        mfl.forEach(function (p) { rowKeys.push('p' + p.id); });
+        if (canReuseRows(oldRows, rowKeys, list)) {
+          // 行集合/顺序没变（下载时的常态）：只刷内容，预览图不会重新加载
+          updateThreadRowEl(oldRows[0], mt);
+          mfl.forEach(function (p, i) { updatePostRowEl(oldRows[i + 1], p); });
+          state.visKeys = rowKeys.slice();
+        } else {
+          oldRows.forEach(function (r) { r.remove(); });
+          list.appendChild(threadRow(mt, true)); // 钉在表头下面的主题行
+          var editRows = [list.lastChild];
+          mfl.forEach(function (p) {
+            list.appendChild(postRow(p, false));
+            editRows.push(list.lastChild);
+          });
+          // 连接管理视图里同样能批量勾选：连接行（黄色吸顶行）+ 它下面的楼层
+          applyEditMode(list, editRows, rowKeys);
+        }
         finishDlist();
         list.scrollTop = keep;
         return;
@@ -474,15 +553,17 @@
         if (en.kind !== 't') return statusRankOfPost(en.p);
         var m2 = threadMeta(en.th);
         if (m2.joined === 0) return 0; // 未开始
-        var errN = 0, dlN = 0, pausedN = 0;
+        var errN = 0, dlN = 0, pausedN = 0, queuedN = 0;
         m2.floors.forEach(function (p) {
           if (p.status === 'error') errN++;
           else if (p.status === 'downloading') dlN++;
+          else if (p.status === 'queued') queuedN++;
           else if (p.status === 'paused') pausedN++;
         });
         if (m2.done === m2.joined) return 4;        // 全部完成
         if (dlN > 0) return 3;                      // 有楼层在下载
         if (m2.done + errN === m2.joined) return 1; // 剩下的都死了
+        if (queuedN > 0) return 2.5;                // 已点开始、排队等槽位
         if (pausedN > 0) return 2;                  // 已暂停
         return 0;
       }
@@ -553,16 +634,27 @@
     // 否则非默认排序时选中的范围和高亮对不上
     state.visOrder = [];
     state.visKeys = []; // 全部可见行（含 Thread），编辑模式 shift 范围勾选用
-    var rowKeys = [], editRows = [];
-    entries.forEach(function (en) {
-      var isT = en.kind === 't';
-      if (isT) list.appendChild(threadRow(en.th, false));
-      else { list.appendChild(postRow(en.p, true)); state.visOrder.push(en.p.id); }
-      rowKeys.push(isT ? 't' + en.th.id : 'p' + en.p.id);
-      editRows.push(list.lastChild);
-    });
-    // 编辑模式：表头全选 + 每行勾选框（连接行与楼层行一视同仁）
-    applyEditMode(list, editRows, rowKeys);
+    var rowKeys = entries.map(orderKey);
+    if (canReuseRows(oldRows, rowKeys, list)) {
+      // 行集合与顺序都没变（下载时的常态）：原地刷新文字/进度条，
+      // 不重建 DOM，预览缩略图就不会每 250ms 重新加载一次
+      entries.forEach(function (en, i) {
+        if (en.kind === 't') updateThreadRowEl(oldRows[i], en.th);
+        else { updatePostRowEl(oldRows[i], en.p); state.visOrder.push(en.p.id); }
+      });
+      state.visKeys = rowKeys.slice();
+    } else {
+      oldRows.forEach(function (r) { r.remove(); });
+      var editRows = [];
+      entries.forEach(function (en) {
+        var isT = en.kind === 't';
+        if (isT) list.appendChild(threadRow(en.th, false));
+        else { list.appendChild(postRow(en.p, true)); state.visOrder.push(en.p.id); }
+        editRows.push(list.lastChild);
+      });
+      // 编辑模式：表头全选 + 每行勾选框（连接行与楼层行一视同仁）
+      applyEditMode(list, editRows, rowKeys);
+    }
     finishDlist();
     list.scrollTop = keep;
   }
@@ -621,21 +713,67 @@
     if (!img || img.getAttribute('src')) return;
     // 加载失败把 src 撤掉：空 img 不渲染破图图标，右键“重载预览图”可重试
     img.onerror = function () { img.removeAttribute('src'); };
+    if (row.classList.contains('gv-row-thread')) { loadThreadPvThumb(row, img); return; }
     var pid = +row.getAttribute('data-id');
     if (!pid) return;
     if (state.pvFirst[pid]) { img.src = state.pvFirst[pid]; return; }
     if (state.pvLoading[pid]) { state.pvLoading[pid].push(img); return; }
     state.pvLoading[pid] = [img];
     App().ListImages(pid).then(function (imgs) {
-      var im = (imgs || [])[0];
+      var list = imgs || [];
+      var im = list[0];
+      // 用户随机换过的那张优先（pvImgId 由后端随帖子下发）
+      var post = state.posts.find(function (x) { return x.id === pid; });
+      if (post && post.pvImgId) {
+        var picked = list.find(function (x) { return x.id === post.pvImgId; });
+        if (picked) im = picked;
+      }
       // 与 showPreviewImage 同一套取图优先级：本地文件 → 直链 → 缩略端点
-      var url = '';
-      if (im) url = (im.state === 'done' && im.filePath) ? ('/local/' + im.id)
-        : (im.directUrl || (im.thumbUrl ? '/thumbs/' + im.id : ''));
+      var url = pvFirstUrl(im);
       if (url) state.pvFirst[pid] = url;
       (state.pvLoading[pid] || []).forEach(function (el) { if (url) el.src = url; });
       delete state.pvLoading[pid];
     }).catch(function () { delete state.pvLoading[pid]; });
+  }
+
+  // pvFirstUrl 与 showPreviewImage 同一套取图优先级：本地文件 → 直链 → 缩略端点
+  function pvFirstUrl(im) {
+    if (!im) return '';
+    return (im.state === 'done' && im.filePath) ? ('/local/' + im.id)
+      : (im.directUrl || (im.thumbUrl ? '/thumbs/' + im.id : ''));
+  }
+
+  // loadThreadPvThumb 主题（黄色）行的首图：优先用已加入楼层（第一个楼层，
+  // 查不到图顺延试后面两个）；都没有就用主题自带的首图（添加/后台补抓时
+  // 后端已从主题页取好存库）。
+  function loadThreadPvThumb(row, img) {
+    var tid = +row.getAttribute('data-tid');
+    var t = state.threads.find(function (x) { return x.id === tid; });
+    if (t && t.thumbUrl) { img.src = t.thumbUrl; return; }
+    if (!t) return;
+    var floors = threadMeta(t).floors.slice(0, 3);
+    var i = 0;
+    var tryNext = function () {
+      if (i >= floors.length) return;
+      var pid = floors[i++].id;
+      if (state.pvFirst[pid]) { img.src = state.pvFirst[pid]; return; }
+      App().ListImages(pid).then(function (imgs) {
+        var url = pvFirstUrl((imgs || [])[0]);
+        if (url) { state.pvFirst[pid] = url; img.src = url; return; }
+        tryNext();
+      }).catch(function () {});
+    };
+    tryNext();
+  }
+
+  // setPvThumbSrc 把换过的缩略图直接贴到这一条的所有行上（普通列表与主题
+  // 管理视图里同一帖可能有多行）。不重建 DOM，所以不会触发重新加载。
+  function setPvThumbSrc(pid, url) {
+    if (!pid || !url) return;
+    $('gv-dlist').querySelectorAll('.gv-row[data-id="' + pid + '"]').forEach(function (row) {
+      var img = row.querySelector('.gv-pvcell img');
+      if (img) img.src = url;
+    });
   }
 
   // reloadPvThumb 强制重取一个条目的预览图：清掉 URL 缓存和已填的 src，
@@ -695,6 +833,69 @@
       openCtx(e.clientX, e.clientY, p.id);
     });
     return row;
+  }
+
+  // ---------- 行原地刷新（下载时不重建 DOM） ----------
+  // 下载中 posts:dirty 每 250ms 一次，重建整表会让"图片预览表头"里的 <img>
+  // 重新创建 → 重新加载 → 预览列肉眼可见地闪。行集合与顺序没变时只改文字和
+  // 进度条宽度，DOM 节点（以及已经加载好的缩略图）原样留着。
+
+  // rowKeyOfEl 行的身份，命名与 renderPosts 里的 rowKeys 保持一致
+  function rowKeyOfEl(el) {
+    if (!el) return '';
+    if (el.classList.contains('gv-row-thread')) return 't' + el.getAttribute('data-tid');
+    return 'p' + el.getAttribute('data-id');
+  }
+
+  // canReuseRows 行数、行身份、行顺序与本次渲染完全一致，且不在编辑模式
+  // （编辑模式的行里插了勾选框，状态由 applyEditMode 统一管理）
+  function canReuseRows(oldRows, keys, list) {
+    if (state.editMode) return false;
+    if (list && list.classList.contains('editing')) return false;
+    if (oldRows.length !== keys.length) return false;
+    var wantPv = pvHeadOn(); // 预览列刚打开/关闭时必须重建，行里少了/多了缩略格
+    for (var i = 0; i < keys.length; i++) {
+      var el = oldRows[i];
+      if (rowKeyOfEl(el) !== keys[i]) return false;
+      if (el.querySelector('.gv-ckbox')) return false;
+      // 普通行和主题行都带预览格，开关预览列后必须重建
+      if (wantPv !== !!el.querySelector('.gv-pvcell')) return false;
+    }
+    return true;
+  }
+
+  // updateStatusCell 只改状态条：宽度、文案、下载中发光
+  function updateStatusCell(cell, w, t, glowing) {
+    if (!cell) return;
+    cell.classList.toggle('gv-dl', !!glowing);
+    var bar = cell.firstElementChild, txt = cell.lastElementChild;
+    if (bar && bar !== txt) bar.style.width = w + '%';
+    if (txt) txt.textContent = t;
+  }
+
+  function updatePostRowEl(row, p) {
+    if (!row) return;
+    var st = statusOf(p), c = row.children;
+    if (c[0]) c[0].textContent = p.title || '';
+    if (c[1]) c[1].textContent = '楼层 #' + p.postId;
+    if (c[2]) c[2].textContent = p.done + ' / ' + p.failed + ' / ' + p.total;
+    updateStatusCell(c[3], st.w, st.t, p.status === 'downloading' || (state.running && state.running[p.id]));
+    if (c[4]) c[4].textContent = (p.createdAt || '').slice(0, 16);
+    if (c[5]) c[5].textContent = p.hosts || '';
+    row.classList.toggle('sel', state.sel.indexOf(p.id) >= 0);
+    if (p.mark) row.setAttribute('data-mark', p.mark);
+    else row.removeAttribute('data-mark');
+  }
+
+  function updateThreadRowEl(row, t) {
+    if (!row) return;
+    var st = threadStatusOf(t), c = row.children;
+    if (c[0]) c[0].textContent = t.title || '';
+    if (c[2]) c[2].textContent = st.m.done + ' / ' + st.m.joined + ' / ' + (t.postCount || 0);
+    updateStatusCell(c[3], st.pct, st.txt, st.dl);
+    if (c[4]) c[4].textContent = (t.createdAt || '').slice(0, 16);
+    if (t.mark) row.setAttribute('data-mark', t.mark);
+    else row.removeAttribute('data-mark');
   }
 
   function finishDlist() {
@@ -760,12 +961,15 @@
   }
 
   // ---------- Log ----------
-  function addLogLine(level, msg) {
+  function addLogLine(level, msg, at) {
     var list = $('gv-loglist');
+    if (!list) return;
     var row = document.createElement('div');
     row.className = 'gv-logrow';
-    row.innerHTML = '<span class="gv-t">' + new Date().toTimeString().slice(0, 8) + '</span>' +
-      '<span class="gv-lvl-' + (level === 'ERROR' ? 'e' : level === 'WARN' ? 'w' : 'i') + '">' + esc(level.toUpperCase()) + '</span>' +
+    // at = 数据库里记录的时刻。历史日志必须用它，否则整屏旧报错全被显示成
+    // "现在"，看着就像本次启动又炸了一遍。
+    row.innerHTML = '<span class="gv-t">' + esc(at || new Date().toTimeString().slice(0, 8)) + '</span>' +
+      '<span class="gv-lvl-' + (level === 'ERROR' ? 'e' : level === 'WARN' ? 'w' : 'i') + '">' + esc(String(level).toUpperCase()) + '</span>' +
       '<span>' + esc(msg) + '</span>';
     list.insertBefore(row, list.firstChild);
     while (list.children.length > 500) list.removeChild(list.lastChild);
@@ -1359,6 +1563,8 @@
     // 预览表头没开就没有预览图可重载，菜单项不出现
     var rpv = $('gv-ctxreloadpv');
     if (rpv) rpv.style.display = pvHeadOn() ? '' : 'none';
+    var rnd = $('gv-ctxrandpv');
+    if (rnd) rnd.style.display = pvHeadOn() ? '' : 'none';
     var detailBtn = ctx.querySelector('[data-act="detail"]');
     var n = state.sel.length;
     var detailTarget = state.ctxPost
@@ -1504,6 +1710,27 @@
       case 'reloadpv':
         reloadPvThumb(state.ctxPost);
         break;
+      case 'randpv': {
+        // 右键行 + 当前选中的多行：每行只在自己的图片里随机换一张，
+        // 选择由后端落库（post.pv_img_id），重启后保持
+        var pvIDs = [];
+        if (state.ctxPost) pvIDs.push(state.ctxPost);
+        selPosts().forEach(function (p) { if (pvIDs.indexOf(p.id) < 0) pvIDs.push(p.id); });
+        if (state.editMode) {
+          editSelKeys().pids.forEach(function (id) { if (pvIDs.indexOf(id) < 0) pvIDs.push(id); });
+        }
+        if (!pvIDs.length) { toast('先选中一个条目'); break; }
+        App().RandomPostPreview(pvIDs).then(function (res) {
+          (res || []).forEach(function (r) {
+            var pid = +r.postId;
+            state.pvFirst[pid] = r.url;
+            setPvThumbSrc(pid, r.url);
+          });
+          var cnt = (res || []).length;
+          toast(cnt ? ('已换 ' + cnt + ' 张缩略图') : '这些楼层没有别的图片可换');
+        }).catch(function (e) { toast('换图失败：' + e); });
+        break;
+      }
       case 'pause':
         if (isThread) {
           var t1 = state.threads.find(function (x) { return x.id === state.selThread; });
@@ -1558,13 +1785,6 @@
           break;
         }
         if (sel.length === 1) openRename(sel[0]);
-        break;
-      case 'move':
-        if (sel.length === 1) {
-          App().PickDownloadDir(I18N.L('更改下载目录')).then(function (dir) {
-            if (dir) { App().SetPostDir(sel[0].id, dir); toast('下载目录已更改为 ' + dir); refreshAll(); }
-          });
-        }
         break;
       case 'folder':
         function openFolderAt(d) {
@@ -1671,6 +1891,12 @@
     // 若在 then 里再赋值会把已经收到的楼层冲掉
     state.floors = [];
     state.floorTotal = 0;
+    state.floorDone = false;
+    state.floorQuery = '';
+    state.floorRev = (state.floorRev || 0) + 1;
+    if ($('gv-fsearch')) $('gv-fsearch').value = '';
+    updateFloorSearchCount();
+    resetFloorViewportCache();
     var ut = $('gv-fusethread');
     // 主题总楼层数 ≤3 时默认勾上「直接使用主页标题」：这种小主题常常是同一套图
     // 分几层发，默认不按层建子目录，避免 主题/6F、主题/7F 里各存一份重复内容。
@@ -1700,11 +1926,13 @@
       else state.floors.push(f);
     });
     state.floors.sort(function (a, b) { return (a.no || 0) - (b.no || 0); });
+    state.floorRev = (state.floorRev || 0) + 1; // 名字补齐后筛选结果可能变
     return true;
   }
 
   // renderFloorsAll 楼层增量到达后重建虚拟列表并刷新统计；空列表时保留占位。
   function renderFloorsAll() {
+    if (state.floorQuery) updateFloorSearchCount();
     $('gv-totalf').textContent = state.floors.length;
     $('gv-totalp').textContent = state.floors.filter(function (f) { return f.imgs > 0; }).length;
     if (!state.floors.length) {
@@ -1716,7 +1944,7 @@
   }
 
   function scrollToFloor(postId) {
-    var idx = state.floors.findIndex(function (f) { return f.postId === postId; });
+    var idx = floorViewList().findIndex(function (f) { return f.postId === postId; });
     if (idx > 0) $('gv-flist').scrollTop = idx * ROW_H;
   }
 
@@ -1745,7 +1973,7 @@
     if (pl.texts) {
       Object.keys(pl.texts).forEach(function (k) {
         var f = state.floors.find(function (x) { return x.postId === +k; });
-        if (f && pl.texts[k]) { f.name = pl.texts[k]; dirty = true; }
+        if (f && pl.texts[k]) { f.name = pl.texts[k]; f.named = true; dirty = true; state.floorRev = (state.floorRev || 0) + 1; }
       });
     }
     if (dirty) renderFloorsAll();
@@ -1759,10 +1987,21 @@
         state.floorPreselect = 0;
       }
     }
-    updateFloorLoadUI(!!pl.done, pl.total);
+    // 楼层流抓完一次就永远算"完成"：视窗按需抓名字时会再发不带 done 的
+    // floors:page，不能让"加载更多/加载全部"按钮又冒出来
+    if (pl.done) state.floorDone = true;
+    updateFloorLoadUI(!!pl.done || !!state.floorDone, pl.total);
   }
 
   var ROW_H = 52; // 行内含 48px 缩略图（对齐 photolist 的 gv-th2）
+  // addedMark 已加入下载的楼层在楼层号后面打一个蓝色对勾。
+  // 勾选框只表示“本次选中”，看不出哪些楼层上次就已经收过了。
+  function addedMark(f) {
+    if (!f || !f.added) return '';
+    return '<svg class="gv-added" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
+      ' stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">' +
+      '<title>已加入下载</title><path d="M20 6 9 17l-5-5"/></svg>';
+  }
   var floorScrollBound = false; // scroll 监听只挂一次（以前每批都挂，越挂越多）
   function buildVirtualList() {
     var flist = $('gv-flist');
@@ -1770,7 +2009,7 @@
     // 用户正在点的行被换掉，右键/勾选看起来就"失效"了
     var keep = flist.scrollTop;
     flist.innerHTML = '';
-    var h = state.floors.length * ROW_H;
+    var h = floorViewList().length * ROW_H;
     var spacer = document.createElement('div');
     spacer.style.height = h + 'px';
     spacer.style.position = 'relative';
@@ -1783,18 +2022,88 @@
     renderFloorWindow();
   }
 
+  // ---------- 楼层搜索筛选 ----------
+  // 搜索只筛"看得见/点得到"的列表窗口：state.floors 是完整楼层表，
+  // 勾选状态另按 postId 记，所以清空搜索后原来勾过的楼层还在。
+  var floorViewCache = { sig: '', list: [] };
+  function floorViewList() {
+    var q = (state.floorQuery || '').trim().toLowerCase();
+    var sig = q + '|' + state.floors.length + '|' + (state.floorRev || 0);
+    if (floorViewCache.sig === sig && floorViewCache.list.length) return floorViewCache.list;
+    var list = state.floors;
+    if (q) {
+      // 纯楼层号（"12" / "12f"）按楼层号精确命中，其余按楼层名包含匹配
+      var m = /^(\d+)\s*f?$/.exec(q);
+      var no = m ? +m[1] : -1;
+      list = state.floors.filter(function (f) {
+        if (no > 0 && f.no === no) return true;
+        return (f.name || '').toLowerCase().indexOf(q) !== -1;
+      });
+    }
+    floorViewCache = { sig: sig, list: list };
+    return list;
+  }
+  var floorSearchTimer = null;
+  // 匹配数提示：筛选词为空时隐藏；没匹配到要区分"主题里真没有"和
+  // "后面的楼层还没加载"，否则用户会以为主题没有这一层
+  function updateFloorSearchCount() {
+    var fc = $('gv-fcount');
+    if (!fc) return;
+    var q = (state.floorQuery || '').trim();
+    if (!q) {
+      fc.style.display = 'none';
+      fc.textContent = '';
+      return;
+    }
+    var n = floorViewList().length;
+    fc.style.display = '';
+    if (n > 0) {
+      fc.textContent = '匹配 ' + n + ' 层';
+      fc.style.color = 'var(--gv-fg2)';
+    } else {
+      var rest = (state.floorTotal || 0) - state.floors.length;
+      if (rest > 0 && flView.allKicked) {
+        fc.textContent = '正在加载剩余 ' + rest + ' 层的名称，匹配结果会自己补上…';
+        fc.style.color = 'var(--gv-fg2)';
+      } else {
+        fc.textContent = rest > 0 ? ('没匹配到（还有 ' + rest + ' 层未加载，点「加载全部」后再搜）') : '没匹配到';
+        fc.style.color = 'var(--gv-err)';
+      }
+    }
+  }
+  function applyFloorSearch(resetScroll) {
+    state.floorQuery = $('gv-fsearch') ? $('gv-fsearch').value : '';
+    // 名字是按视窗懒加载的，还没滚到的楼层搜不出来：搜不到又确实还有楼层
+    // 没加载时，自动点一次"加载全部"（每次打开弹窗只触发一次），
+    // 后续每批名字到位都会刷新匹配数
+    if ((state.floorQuery || '').trim() && !floorViewList().length && !state.floorDone &&
+        !flView.allKicked && state.floorThread) {
+      flView.allKicked = true;
+      var rest = (state.floorTotal || 0) - state.floors.length;
+      if (rest > 0) {
+        try { var pr = App().FetchMoreFloors(state.floorThread, true); if (pr && pr.catch) pr.catch(function () {}); } catch (e) {}
+        var fc0 = $('gv-fcount');
+        if (fc0) { fc0.style.display = ''; fc0.style.color = 'var(--gv-fg2)'; fc0.textContent = '正在加载剩余楼层的名称，匹配结果会自己补上…'; }
+      }
+    }
+    updateFloorSearchCount();
+    buildVirtualList();
+    if (resetScroll) $('gv-flist').scrollTop = 0;
+  }
   function renderFloorWindow() {
     var flist = $('gv-flist');
     var spacer = flist.firstChild;
-    if (!spacer || !state.floors.length) return;
+    if (!spacer) return;
+    flist.querySelectorAll('.gv-flrow').forEach(function (r) { r.remove(); });
+    var view = floorViewList();
+    if (!view.length) return;
     var top = flist.scrollTop;
     var vh = flist.clientHeight;
     var start = Math.max(0, Math.floor(top / ROW_H) - 5);
-    var end = Math.min(state.floors.length, Math.ceil((top + vh) / ROW_H) + 5);
-    flist.querySelectorAll('.gv-flrow').forEach(function (r) { r.remove(); });
+    var end = Math.min(view.length, Math.ceil((top + vh) / ROW_H) + 5);
     var frag = document.createDocumentFragment();
     for (var i = start; i < end; i++) {
-      var f = state.floors[i];
+      var f = view[i];
       var row = document.createElement('div');
       row.className = 'gv-flrow' + (f.imgs === 0 ? ' empty' : '') + (state.floorChecked[f.postId] ? ' checked' : '');
       row.style.position = 'absolute';
@@ -1804,23 +2113,168 @@
       row.innerHTML =
         '<input type="checkbox" style="width:13px;height:13px"' + (state.floorChecked[f.postId] ? ' checked' : '') + (f.imgs === 0 ? ' disabled' : '') + '>' +
         '<div class="gv-th2"' + (f.thumb ? ' style="background-image:url(\'/floorthumb?url=' + encodeURIComponent(f.thumb) + '\')"' : '') + '></div>' +
-        '<span class="gv-no">' + f.no + 'F</span>' +
+        '<span class="gv-no">' + f.no + 'F' + addedMark(f) + '</span>' +
         '<span class="gv-t">' + (f.name ? esc(f.name) : '<span style="color:var(--gv-fg2)">（无图楼层）</span>') + '</span>' +
         '<span class="gv-cnt">' + (f.imgs ? f.imgs + ' 图' : '—') + '</span>' +
         '<span class="gv-st" style="color:var(--gv-fg2)">' + (f.hosts ? esc(f.hosts) : (f.imgs ? '未知图床' : '—')) + '</span>';
       frag.appendChild(row);
     }
     flist.appendChild(frag);
+    queueFloorViewportLoads(start, end);
+  }
+
+  // ---------- 楼层选择器：视窗按需加载 ----------
+  // 长主题（上千层）里，楼层名原来只能等后端顺序爬页爬过来，滚到第 800 层
+  // 要等好几分钟；缩略图也要一条条排队。这里只针对"当前窗口里看得见的行"
+  // 去要：名字让后端直接抓这几层所在的那一页，缩略图让后端并发预热本地
+  // 缓存，前端 <img>/background-image 随即命中，一屏图几乎同时出现。
+  var flView = { timer: null, askedText: {}, askedThumb: {}, pendText: [], pendThumb: [], rowID: 0 };
+  function resetFloorViewportCache() {
+    flView.askedText = {};
+    flView.askedThumb = {};
+    flView.pendText = [];
+    flView.pendThumb = [];
+    flView.rowID = 0;
+    flView.allKicked = false;
+    if (flView.timer) { clearTimeout(flView.timer); flView.timer = null; }
+  }
+  function queueFloorViewportLoads(start, end) {
+    var rowID = state.floorThread;
+    if (!rowID) return;
+    var needText = [], needThumb = [];
+    var view = floorViewList();
+    for (var i = start; i < end; i++) {
+      var f = view[i];
+      if (!f || !f.postId) continue;
+      // named=false 的名字还只是 XML 骨架的占位（主题标题变体）
+      if (!f.named && !flView.askedText[f.postId]) needText.push(f.postId);
+      if (f.thumb && !flView.askedThumb[f.postId]) needThumb.push(f.postId);
+    }
+    if (!needText.length && !needThumb.length) return;
+    // 只保留"最后停住的那一屏"：快速滚动时中间的窗口随即作废，
+    // 不会因为滚过去一趟就把几十屏的楼层名全排进队
+    flView.pendText = needText;
+    flView.pendThumb = needThumb;
+    flView.rowID = rowID;
+    if (flView.timer) clearTimeout(flView.timer);
+    flView.timer = setTimeout(flushFloorViewportLoads, 220);
+  }
+  function flushFloorViewportLoads() {
+    flView.timer = null;
+    var rowID = flView.rowID;
+    var texts = flView.pendText, thumbs = flView.pendThumb;
+    flView.pendText = [];
+    flView.pendThumb = [];
+    if (!rowID || state.floorThread !== rowID) return;
+    texts.forEach(function (id) { flView.askedText[id] = true; });
+    thumbs.forEach(function (id) { flView.askedThumb[id] = true; });
+    var swallow = function (p) { if (p && p.catch) p.catch(function () {}); };
+    if (texts.length) { try { swallow(App().RequestFloorTexts(rowID, texts)); } catch (e) {} }
+    if (thumbs.length) { try { swallow(App().WarmFloorThumbs(rowID, thumbs)); } catch (e) {} }
   }
 
   function floorAt(el) {
     var row = el.closest('.gv-flrow');
     if (!row) return null;
-    return state.floors[+row.getAttribute('data-i')];
+    return floorViewList()[+row.getAttribute('data-i')];
   }
 
   // ---------- floor row context menu ----------
   var floorCtxTarget = null;
+  // 右侧大预览当前显示的是哪一层（换完缩略图要顺手刷新它）
+  var flPreviewPost = 0;
+
+  // applyFloorThumbPicks 把后端换好的缩略图贴回列表：改 state.floors 里的
+  // thumb、当前窗口里那一行的背景图、以及右侧大预览（正显示这层时）。
+  // 不重排列表，所以滚动位置和勾选状态都不受影响。
+  function applyFloorThumbPicks(list) {
+    (list || []).forEach(function (r) {
+      var pid = +r.postId;
+      for (var i = 0; i < state.floors.length; i++) {
+        if (state.floors[i].postId === pid) { state.floors[i].thumb = r.thumb; break; }
+      }
+      $('gv-flist').querySelectorAll('.gv-flrow').forEach(function (el) {
+        var f = floorAt(el);
+        if (!f || f.postId !== pid) return;
+        var box = el.querySelector('.gv-th2');
+        if (box) box.style.backgroundImage = 'url(\'/floorthumb?url=' + encodeURIComponent(r.thumb) + '\')';
+      });
+      if (flPreviewPost === pid) {
+        var cur = state.floors.find(function (x) { return x.postId === pid; });
+        if (cur) showFloorPreview(cur);
+      }
+    });
+  }
+
+  // randomFloorThumb 给指定楼层随机换一张缩略图：只在该楼层自己的图片里挑，
+  // 后端落库（floor_pick），下次打开楼层列表还是这张。
+  function randomFloorThumb(postIDs) {
+    if (!state.floorThread || !postIDs || !postIDs.length) return;
+    App().RandomFloorThumb(state.floorThread, postIDs).then(function (res) {
+      var list = res || [];
+      applyFloorThumbPicks(list);
+      toast(list.length ? ('已换 ' + list.length + ' 层缩略图') : '这些楼层没有别的图片可换');
+    }).catch(function (e) { toast('换图失败：' + e); });
+  }
+
+  // thumbSizeOf 取一张楼层缩略图的真实分辨率（图床失效时会返回一张统一的
+  // 240×240 占位图，靠尺寸就能认出来）。走本地 /floorthumb 代理，已缓存的
+  // 直接命中，没缓存的由后端取一次再回给浏览器；取不到返回 null。
+  function thumbSizeOf(thumb) {
+    return new Promise(function (resolve) {
+      var im = new Image();
+      im.onload = function () { resolve({ w: im.naturalWidth, h: im.naturalHeight }); };
+      im.onerror = function () { resolve(null); };
+      im.src = '/floorthumb?url=' + encodeURIComponent(thumb);
+    });
+  }
+
+  // 正在自动扫描期间禁止重复触发：几百层的扫描要几秒，连点会把请求叠起来
+  var autoThumbScanning = false;
+
+  // autoReplaceBadFloorThumbs 一次性把当前主题里"缩略图是 240×240"的楼层挑出来，
+  // 每层随机换成它自己的另一张图。检查范围 = 已加载的全部楼层（含还没缓存、
+  // 需要联网取一次的），并发 6 个，避免一口气打几百个请求。
+  function autoReplaceBadFloorThumbs() {
+    if (!state.floorThread || autoThumbScanning) return;
+    var list = state.floors.filter(function (f) { return f.thumb && f.imgs > 0; });
+    if (!list.length) { toast('没有可检查的缩略图'); return; }
+    autoThumbScanning = true;
+    toast('正在检查 ' + list.length + ' 层的缩略图…');
+    var bad = [], i = 0, active = 0, CONC = 6;
+    new Promise(function (resolve) {
+      function tick() {
+        if (i >= list.length && active === 0) { resolve(); return; }
+        while (active < CONC && i < list.length) {
+          (function (f) {
+            active++;
+            var finish = function () { active--; tick(); };
+            thumbSizeOf(f.thumb).then(function (sz) {
+              if (sz && sz.w === 240 && sz.h === 240) bad.push(f.postId);
+              finish();
+            }, finish);
+          })(list[i++]);
+        }
+      }
+      tick();
+    }).then(function () {
+      if (!bad.length) { toast('没发现 240×240 的失效缩略图'); return; }
+      toast('发现 ' + bad.length + ' 张失效缩略图，正在更换…');
+      return App().RandomFloorThumb(state.floorThread, bad).then(function (res) {
+        applyFloorThumbPicks(res || []);
+        toast('已自动换掉 ' + (res || []).length + ' 张失效缩略图');
+      });
+    }).catch(function (e) { toast('自动换图失败：' + e); })
+      .then(function () { autoThumbScanning = false; });
+  }
+
+  // 双击楼层条目 = 给这一层随机换缩略图（双击换图只在楼层/选图界面生效，
+  // 列表里的双击仍然是"打开楼层/选图"）
+  $('gv-flist').addEventListener('dblclick', function (e) {
+    var f = floorAt(e.target);
+    if (f) randomFloorThumb([f.postId]);
+  });
+
   $('gv-flist').addEventListener('contextmenu', function (e) {
     var f = floorAt(e.target);
     if (!f) return;
@@ -1829,7 +2283,8 @@
     var menu = $('gv-flctx');
     menu.classList.add('open');
     menu.style.left = Math.min(e.clientX, window.innerWidth - 190) + 'px';
-    menu.style.top = Math.min(e.clientY, window.innerHeight - 100) + 'px';
+    // 按菜单实际高度收一下，免得贴到窗口底部时最后几项被截掉
+    menu.style.top = Math.min(e.clientY, Math.max(4, window.innerHeight - menu.offsetHeight - 8)) + 'px';
     icons();
   });
   document.addEventListener('click', function (e) {
@@ -1848,6 +2303,16 @@
     } else if (b.getAttribute('data-act') === 'copy-name') {
       if (!f.name) { toast('该楼层没有名称'); return; }
       App().WriteClipboard(f.name).then(function () { toast('名称已复制：' + f.name); });
+    } else if (b.getAttribute('data-act') === 'rand-floor-thumb') {
+      // 右键的这层 + 当前勾选的楼层一起换
+      var targets = [f.postId];
+      state.floors.forEach(function (x) {
+        if (state.floorChecked[x.postId] && targets.indexOf(x.postId) < 0) targets.push(x.postId);
+      });
+      randomFloorThumb(targets);
+    } else if (b.getAttribute('data-act') === 'auto-floor-thumb') {
+      // 扫当前主题已加载的全部楼层，把缩略图是 240×240 的失效图一次换掉
+      autoReplaceBadFloorThumbs();
     }
   });
 
@@ -1866,6 +2331,7 @@
   function showFloorPreview(f) {
     var ph = $('gv-fpph');
     var img = $('gv-fpimg');
+    flPreviewPost = f.postId;
     var existing = img.querySelector('img');
     if (existing) existing.remove();
     if (f.thumb) {
@@ -1889,7 +2355,9 @@
     $('gv-selimgs').textContent = imgs;
   }
   function setRangeFloors(lo, hi, val) {
-    state.floors.forEach(function (f) {
+    // 搜索筛选生效时，"全选有图/反选/范围勾选"只作用于当前筛选结果，
+    // 免得搜索后点全选把看不见的楼层也勾上
+    floorViewList().forEach(function (f) {
       if (f.imgs === 0) return;
       if (f.no >= lo && f.no <= hi) state.floorChecked[f.postId] = val;
     });
@@ -1899,8 +2367,26 @@
   $('gv-jump').addEventListener('input', function () {
     var n = +this.value;
     if (n >= 1) {
-      var idx = state.floors.findIndex(function (f) { return f.no >= n; });
+      var idx = floorViewList().findIndex(function (f) { return f.no >= n; });
       if (idx >= 0) $('gv-flist').scrollTop = idx * ROW_H;
+    }
+  });
+  // 搜索框：输入即筛（120ms 防抖，1000 层也跟手），回车立即生效，Esc 清空
+  $('gv-fsearch').addEventListener('input', function () {
+    if (floorSearchTimer) clearTimeout(floorSearchTimer);
+    floorSearchTimer = setTimeout(function () {
+      floorSearchTimer = null;
+      applyFloorSearch(true);
+    }, 120);
+  });
+  $('gv-fsearch').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      if (floorSearchTimer) { clearTimeout(floorSearchTimer); floorSearchTimer = null; }
+      applyFloorSearch(true);
+    } else if (e.key === 'Escape') {
+      this.value = '';
+      if (floorSearchTimer) { clearTimeout(floorSearchTimer); floorSearchTimer = null; }
+      applyFloorSearch(true);
     }
   });
   $('gv-rangeok').addEventListener('click', function () {
@@ -1911,7 +2397,7 @@
   $('gv-all').addEventListener('click', function () { setRangeFloors(1, 1e9, true); });
   $('gv-none').addEventListener('click', function () { setRangeFloors(1, 1e9, false); });
   $('gv-inv').addEventListener('click', function () {
-    state.floors.forEach(function (f) {
+    floorViewList().forEach(function (f) {
       if (f.imgs === 0) return;
       state.floorChecked[f.postId] = !state.floorChecked[f.postId];
     });
@@ -1931,6 +2417,8 @@
       state.floors = [];
       state.floorChecked = {};
       state.floorTotal = 0;
+      state.floorDone = false;
+      resetFloorViewportCache();
       buildVirtualList();
       $('gv-totalf').textContent = '0';
       $('gv-totalp').textContent = '0';
@@ -3388,6 +3876,15 @@
       if (!pid) return;
       refreshImages(pid);
     });
+
+    // 后台给存量主题补抓到首图了：刷新主题列表，主题行左侧的预览格
+    // （懒加载还没填 src 的）就能拿到 thumbUrl 显示出来
+    window.runtime.EventsOn('threads:dirty', function () {
+      App().ListThreads().then(function (ts) {
+        state.threads = ts || [];
+        renderPosts();
+      }).catch(function () {});
+    });
     window.runtime.EventsOn('log:new', function (lines) {
       (lines || []).forEach(function (l) { addLogLine(l.level, l.msg); });
     });
@@ -3407,7 +3904,7 @@
     window.runtime.EventsOn('links:imported', function (res, beep) {
       recordImport(res);
       refreshAll();
-      if (beep) playDoneSound();
+      if (beep) playAddSound();
     });
 
     // 下载中点 × ：后端拦下关闭并要求前端确认（最小化继续 / 强制退出 / 取消）
@@ -3417,36 +3914,90 @@
       if (App().NotifyCloseAskShown) App().NotifyCloseAskShown();
     });
 
-    // 人机验证（Cloudflare）：某图床返回“你是人吗”页面时，提示用户开验证窗口
+    // 人机验证（Cloudflare）：某图床返回“你是人吗”页面时，提示用户开验证窗口。
+    // 一次下载会同时撞上好几个域名（vipr.im / i6.vipr.im / i7.vipr.im 各自要过
+    // 一次验证），所以提示条按“待验证域名集合”维护：只有集合空了才收起。
+    // 以前只记最后一个域名，任何一路验证通过（cf:passed）就把整条提示关掉，
+    // 用户还没来得及点就没了，只能重启程序等它再弹。
+    function renderCfBar() {
+      var bar = $('gv-cfbar');
+      if (!bar) return;
+      var hosts = Object.keys(state.cfPending);
+      if (!hosts.length) { bar.classList.remove('open'); return; }
+      hosts.sort(function (a, b) { return a.length - b.length; }); // 父域优先
+      $('gv-cfhost').textContent = hosts.join('、');
+      bar.classList.add('open');
+      // 多个域名时给一个"全部依次验证"：点一次，程序自己一个个弹窗口
+      var allBtn = $('gv-cfall');
+      if (allBtn) {
+        allBtn.style.display = hosts.length > 1 ? '' : 'none';
+        allBtn.textContent = I18N.L('全部依次验证') + ' (' + hosts.length + ')';
+      }
+      icons();
+    }
+    // setCfPending 用后端给的完整列表覆盖本地集合。targets 是 [{host,url}]：
+    // url 是每个域名最近一次被拦的那张图片页，开窗口必须用它——直接开
+    // https://host/ 往往是个空页面，用户根本看不到图也过不了验证。
+    function setCfPending(list, targets) {
+      state.cfPending = {};
+      (list || []).forEach(function (h) { if (h) state.cfPending[h] = state.cfURLs[h] || ''; });
+      (targets || []).forEach(function (t) {
+        if (!t || !t.host) return;
+        state.cfPending[t.host] = t.url || state.cfPending[t.host] || '';
+        if (t.url) state.cfURLs[t.host] = t.url;
+      });
+      renderCfBar();
+    }
     window.runtime.EventsOn('cf:need', function (pl) {
       if (!pl || !pl.host) return;
       state.cfHost = pl.host;
       state.cfURL = pl.url || '';
-      $('gv-cfhost').textContent = pl.host;
-      $('gv-cfbar').classList.add('open');
-      icons();
+      state.cfURLs[pl.host] = pl.url || '';
+      if (pl.pending && pl.pending.length) setCfPending(pl.pending, pl.targets);
+      else { state.cfPending[pl.host] = pl.url || ''; renderCfBar(); }
     });
-    // 验证通过：后端已收下凭证并自动重下失败的图
+    // 验证通过：后端已收下凭证并自动重下失败的图。还有别的域名没过时提示条留着。
     window.runtime.EventsOn('cf:passed', function (pl) {
-      $('gv-cfbar').classList.remove('open');
+      if (pl && pl.pending) setCfPending(pl.pending, pl.targets);
+      else if (pl && pl.host) { delete state.cfPending[pl.host]; renderCfBar(); }
       var h = (pl && pl.host) ? pl.host + ' ' : '';
       toast('已通过 ' + h + '验证，正在重新下载之前失败的图片');
     });
-    // 提示条上的两个按钮
-    var cfOpen = $('gv-cfopen'), cfLater = $('gv-cfclose');
+    // 提示条上的按钮
+    var cfOpen = $('gv-cfopen'), cfLater = $('gv-cfclose'), cfAll = $('gv-cfall');
+    if (cfAll) cfAll.addEventListener('click', function () {
+      // 批量验证：一次点击，后端把剩下的域名依次开窗口，过完一个自动关窗
+      // 再弹下一个，不用一个个回来点
+      cfAll.disabled = true;
+      App().OpenChallengeAll().then(function (err) {
+        cfAll.disabled = false;
+        if (err) toast(err);
+        else toast('已开始批量验证：在每个窗口里点完“确认是人类”即可，窗口会自动关闭并打开下一个');
+      }).catch(function (err) { cfAll.disabled = false; toast(String(err)); });
+    });
     if (cfOpen) cfOpen.addEventListener('click', function () {
-      var host = state.cfHost || '';
+      var hosts = Object.keys(state.cfPending).sort(function (a, b) { return a.length - b.length; });
+      var host = hosts[0] || state.cfHost || '';
       if (!host) return;
       cfOpen.disabled = true;
-      App().OpenChallengeWindow(host, state.cfURL || '').then(function (err) {
+      App().OpenChallengeWindow(host, state.cfPending[host] || state.cfURLs[host] || '').then(function (err) {
         cfOpen.disabled = false;
         if (err) toast(err);
         else toast('已打开验证窗口：点完“确认是人类”后关闭窗口即可');
       }).catch(function (err) { cfOpen.disabled = false; toast(String(err)); });
     });
     if (cfLater) cfLater.addEventListener('click', function () {
+      if (App().CancelChallengeBatch) App().CancelChallengeBatch().catch(function () {});
       $('gv-cfbar').classList.remove('open');
     });
+    // 批量验证过程中每个窗口关掉都会推一次最新的待验证列表，提示条跟着收缩
+    window.runtime.EventsOn('cf:pending', function (pl) {
+      if (pl && (pl.pending || pl.targets)) setCfPending(pl.pending, pl.targets);
+    });
+    // 重开窗口/切语言后把后端的待验证域名捞回来，提示条不会丢
+    if (App().ChallengeHosts) {
+      App().ChallengeHosts().then(function (list) { setCfPending(list || [], null); }).catch(function () {});
+    }
   }
 
   // ---------- import log ----------
@@ -3644,11 +4195,41 @@
     refreshAll();
     loadImportLog();
     App().ListLogs().then(function (logs) {
-      (logs || []).slice().reverse().forEach(function (l) { addLogLine(l.level, l.msg); });
+      var hist = (logs || []).slice().reverse();
+      hist.forEach(function (l) { addLogLine(l.level, l.msg, l.time); });
+      if (hist.length) {
+        var sep = document.createElement('div');
+        sep.className = 'gv-logsep';
+        sep.textContent = '↑ 以上 ' + hist.length + ' 条是本次启动之前的历史日志';
+        var ll = $('gv-loglist');
+        if (ll) ll.insertBefore(sep, ll.firstChild);
+        var lh = $('gv-loghint');
+        if (lh) lh.textContent = '历史 ' + hist.length + ' 条';
+      }
     });
+    // 清空日志：数据库里的历史一并删掉，免得旧报错每次启动都重新刷一屏
+    (function () {
+      var btn = $('gv-logclear');
+      if (!btn) return;
+      btn.addEventListener('click', function () {
+        if (!confirm('清空日志？数据库里保存的历史记录会一起删掉。')) return;
+        var p = App().ClearLogs ? App().ClearLogs() : Promise.resolve();
+        p.then(function () {
+          var ll = $('gv-loglist');
+          if (ll) ll.innerHTML = '';
+          var lh = $('gv-loghint');
+          if (lh) lh.textContent = '';
+          addLogLine('INFO', '日志已清空');
+        }).catch(function (e) { addLogLine('ERROR', '清空失败：' + e); });
+      });
+    })();
     // persist main-window size (debounced; Go reads the real outer size)
-    var winSvTimer = null;
+    // 开头这 2 秒的 resize 不算：窗口刚创建时 WebView2 会触发一次布局 resize，
+    // 那时程序还在恢复上次的尺寸，这时候存下去会把"默认尺寸"覆盖掉用户的记忆。
+    var winSvTimer = null, winSvArmed = false;
+    setTimeout(function () { winSvArmed = true; }, 2000);
     window.addEventListener('resize', function () {
+      if (!winSvArmed) return;
       if (winSvTimer) clearTimeout(winSvTimer);
       winSvTimer = setTimeout(function () {
         winSvTimer = null;

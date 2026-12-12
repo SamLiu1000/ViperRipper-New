@@ -48,6 +48,9 @@ type Settings struct {
 	WinY int `json:"winY"`
 	WinW int `json:"winW"`
 	WinH int `json:"winH"`
+	// WinMax 记住"关闭时是最大化的"：最大化状态下读到的是屏幕尺寸，
+	// 不能拿它覆盖 WinW/WinH（否则还原后的大小就丢了），只记这个开关。
+	WinMax bool `json:"winMax"`
 	// Download 列表的排序（表头点出来的列号与方向），-1 = 默认按添加日期。
 	// 普通列表和“主题管理”里的楼层列表各记一份，重启后分别保持。
 	SortCol       int `json:"sortCol"`

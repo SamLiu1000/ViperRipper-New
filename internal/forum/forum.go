@@ -20,6 +20,7 @@ import (
 
 	"github.com/antchfx/htmlquery"
 	xhtml "golang.org/x/net/html"
+	"viperipper/internal/l10n"
 	"viperipper/internal/proxy"
 )
 
@@ -42,12 +43,18 @@ type PostRef struct {
 }
 
 type ThreadRef struct {
-	ForumThreadID int64     `json:"threadId"`
-	Title         string    `json:"title"`
-	Security      string    `json:"-"`
-	Forum         string    `json:"forum"`
-	Posts         []PostRef `json:"posts"`
-	Error         string    `json:"error,omitempty"`
+	ForumThreadID int64  `json:"threadId"`
+	Title         string `json:"title"`
+	Security      string `json:"-"`
+	Forum         string `json:"forum"`
+	// Posts 只含有可下载图片的楼层（加帖/下载的语义不变）。
+	Posts []PostRef `json:"posts"`
+	// Floors 是主题的**全部**楼层，包括没有任何图片的纯文字回复
+	// （谢谢、顶帖、求片源等）。楼层选择器要列全楼，否则长主题里
+	// 一半楼层被吞掉，界面上看起来就像"只加载到第 220 层就卡住了"。
+	// XML 通道才有：HTML 通道本身就是按楼层解析，天然是全量。
+	Floors []PostRef `json:"-"`
+	Error  string    `json:"error,omitempty"`
 }
 
 type Client struct {
@@ -150,6 +157,12 @@ func (c *Client) fetchXML(query string, value string) (*ThreadRef, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.ParseThreadXML(body)
+}
+
+// ParseThreadXML 解析 vr.php 的 XML 响应。拆成独立方法是为了能用离线样本
+// 回归"楼层过滤"逻辑（Posts 只留有图楼层，Floors 是全量）。
+func (c *Client) ParseThreadXML(body []byte) (*ThreadRef, error) {
 	var env xmlEnvelope
 	if err := xml.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("vr.php XML parse: %w", err)
@@ -221,7 +234,10 @@ func (c *Client) fetchXML(query string, value string) (*ThreadRef, error) {
 			addImg(ImageRef{PageURL: main, ThumbURL: thumb})
 		}
 		if len(pr.Images) == 0 {
-			continue // original drops image-less posts
+			// 无图楼层不进 Posts（下载语义：没有图就没什么可下的），
+			// 但要留在 Floors 里给楼层选择器列全楼用
+			t.Floors = append(t.Floors, pr)
+			continue
 		}
 		var parts []string
 		for _, h := range order {
@@ -229,6 +245,7 @@ func (c *Client) fetchXML(query string, value string) (*ThreadRef, error) {
 		}
 		pr.Hosts = strings.Join(parts, ", ")
 		t.Posts = append(t.Posts, pr)
+		t.Floors = append(t.Floors, pr)
 	}
 	return t, nil
 }
@@ -304,7 +321,7 @@ func (c *Client) HostLabel() string {
 	if len(c.mirrors) == 0 {
 		return host
 	}
-	return fmt.Sprintf("%s（备用镜像 %d 个）", host, len(c.mirrors))
+	return fmt.Sprintf(l10n.Tr("%s（备用镜像 %d 个）", "%s (%d mirror(s))"), host, len(c.mirrors))
 }
 
 // hostCandidates 返回 主域名 + 镜像（去重，按顺序）。
@@ -369,7 +386,7 @@ func (c *Client) FetchThread(threadID int64) (*ThreadRef, error) {
 // threadID 和 postID 至少给一个；两个都给时优先定位到该楼层。
 func (c *Client) FetchThreadWeb(threadID, postID int64) (*ThreadRef, error) {
 	if threadID == 0 && postID == 0 {
-		return nil, fmt.Errorf("网页解析需要 thread 或 post id")
+		return nil, fmt.Errorf("%s", l10n.Tr("网页解析需要 thread 或 post id", "web parsing needs a thread or post id"))
 	}
 	var lastErr error
 	for _, host := range c.hostCandidates() {
@@ -383,7 +400,7 @@ func (c *Client) FetchThreadWeb(threadID, postID int64) (*ThreadRef, error) {
 		lastErr = err
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("网页解析失败")
+		lastErr = fmt.Errorf("%s", l10n.Tr("网页解析失败", "failed to parse the web page"))
 	}
 	return nil, lastErr
 }
@@ -417,7 +434,7 @@ func (c *Client) fetchThreadWebAt(host string, threadID, postID int64) (*ThreadR
 	}
 	doc, perr := htmlquery.Parse(strings.NewReader(string(body)))
 	if perr != nil {
-		return nil, fmt.Errorf("showthread 页面解析失败：%w", perr)
+		return nil, fmt.Errorf(l10n.Tr("showthread 页面解析失败：%w", "failed to parse the showthread page: %w"), perr)
 	}
 
 	title := ""
@@ -436,7 +453,7 @@ func (c *Client) fetchThreadWebAt(host string, threadID, postID int64) (*ThreadR
 	}
 	imgs := extractWebImages(root, c.forumHost())
 	if len(imgs) == 0 && webLooksPermissionDenied(doc) {
-		return nil, fmt.Errorf("论坛页面显示无权限（请确认 ViperRipper 里的登录仍然有效）")
+		return nil, fmt.Errorf("%s", l10n.Tr("论坛页面显示无权限（请确认 ViperRipper 里的登录仍然有效）", "the forum page says access denied (check that the login in ViperRipper is still valid)"))
 	}
 
 	// 面包屑里的板块名（指向 forums/ 的链接，取最后一个）：与 XML 通道的
@@ -616,7 +633,7 @@ func ParseLink(s string) (threadID, postID int64, err error) {
 		}
 	}
 	if threadID == 0 && postID == 0 {
-		return 0, 0, fmt.Errorf("无法识别链接：%s", s)
+		return 0, 0, fmt.Errorf(l10n.Tr("无法识别链接：%s", "unrecognized link: %s"), s)
 	}
 	return threadID, postID, nil
 }
@@ -628,7 +645,7 @@ func ParseLink(s string) (threadID, postID int64, err error) {
 // forum index afterwards (CheckLogin parses the navbar username).
 func (c *Client) Login(username, password string) error {
 	if strings.TrimSpace(username) == "" || strings.TrimSpace(password) == "" {
-		return fmt.Errorf("请先填写用户名和密码")
+		return fmt.Errorf("%s", l10n.Tr("请先填写用户名和密码", "enter a username and password first"))
 	}
 	c.mu.Lock()
 	c.username = username
@@ -656,17 +673,17 @@ func (c *Client) Login(username, password string) error {
 			return nil
 		}
 		if err == errBadCredentials {
-			return fmt.Errorf("登录失败：用户名或密码错误")
+			return fmt.Errorf("%s", l10n.Tr("登录失败：用户名或密码错误", "login failed: wrong username or password"))
 		}
 		netErr = err
 	}
 	if netErr != nil {
-		return fmt.Errorf("登录失败：%v", netErr)
+		return fmt.Errorf(l10n.Tr("登录失败：%v", "login failed: %v"), netErr)
 	}
-	return fmt.Errorf("登录失败：用户名或密码错误")
+	return fmt.Errorf("%s", l10n.Tr("登录失败：用户名或密码错误", "login failed: wrong username or password"))
 }
 
-var errBadCredentials = fmt.Errorf("账号或密码不正确")
+var errBadCredentials = fmt.Errorf("%s", l10n.Tr("账号或密码不正确", "wrong username or password"))
 
 // loginAt 在指定域名上提交登录表单，并用同一个域名校验会话
 // （cookie 是按域名存的，拿主域名验镜像的登录必然失败）。
@@ -699,7 +716,7 @@ func (c *Client) loginAt(host string, form url.Values) (string, error) {
 // settings) into the client jar, then verifies and records the session.
 func (c *Client) ImportCookies(cookies []*http.Cookie) error {
 	if len(cookies) == 0 {
-		return fmt.Errorf("没有可导入的登录凭据")
+		return fmt.Errorf("%s", l10n.Tr("没有可导入的登录凭据", "no login credentials to import"))
 	}
 	u, err := url.Parse("https://" + c.forumHost() + "/")
 	if err != nil {
@@ -710,7 +727,7 @@ func (c *Client) ImportCookies(cookies []*http.Cookie) error {
 	}
 	name, err := c.CheckLogin()
 	if err != nil {
-		return fmt.Errorf("登录凭据无效或已过期")
+		return fmt.Errorf("%s", l10n.Tr("登录凭据无效或已过期", "login credentials are invalid or expired"))
 	}
 	c.mu.Lock()
 	c.loggedIn = true
@@ -738,7 +755,7 @@ func (c *Client) CheckLogin() (string, error) {
 	c.loggedIn = false
 	c.mu.Unlock()
 	if lastErr == nil {
-		lastErr = fmt.Errorf("未登录")
+		lastErr = fmt.Errorf("%s", l10n.Tr("未登录", "not logged in"))
 	}
 	return "", lastErr
 }
@@ -762,7 +779,7 @@ func (c *Client) checkLoginAt(host string) (string, error) {
 	}
 	page := string(body)
 	if resp.StatusCode != 200 || strings.Contains(page, `name="vb_login_username"`) {
-		return "", fmt.Errorf("未登录")
+		return "", fmt.Errorf("%s", l10n.Tr("未登录", "not logged in"))
 	}
 	name := reNavName.FindStringSubmatch(page)
 	c.mu.Lock()

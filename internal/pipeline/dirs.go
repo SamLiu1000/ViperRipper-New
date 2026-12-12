@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"viperipper/internal/l10n"
 	"viperipper/internal/store"
 )
 
@@ -295,7 +296,7 @@ func (e *Engine) EnsurePostDir(post *store.Post) string {
 	if st, err := os.Stat(want); err == nil {
 		switch {
 		case !st.IsDir():
-			e.log("WARN", "目标路径被同名文件占用：%s（保持原目录）", want)
+			e.log("WARN", l10n.Tr("目标路径被同名文件占用：%s（保持原目录）", "target path is blocked by a file with the same name: %s (keeping current folder)"), want)
 			targetOK = false
 		case hasImageFile(want):
 			return want
@@ -310,9 +311,9 @@ func (e *Engine) EnsurePostDir(post *store.Post) string {
 					}
 					return want
 				}
-				e.log("WARN", "整理重复目录失败：%s", relUnder(e.BaseDir, want))
+				e.log("WARN", l10n.Tr("整理重复目录失败：%s", "failed to tidy up the duplicated folder: %s"), relUnder(e.BaseDir, want))
 			}
-			e.log("WARN", "%s 已存在且含非图片文件，不自动搬动（保持原目录）", relUnder(e.BaseDir, want))
+			e.log("WARN", l10n.Tr("%s 已存在且含非图片文件，不自动搬动（保持原目录）", "%s already exists and contains non-image files; not moving automatically (keeping current folder)"), relUnder(e.BaseDir, want))
 			targetOK = false
 		default:
 			_ = os.Remove(want) // 空壳目录，让位
@@ -399,24 +400,24 @@ func (e *Engine) dirCandidates(post *store.Post, cur string) []string {
 // 失败时保持 from 继续用，绝不丢文件。
 func (e *Engine) moveDir(post *store.Post, from, to string) string {
 	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-		e.log("WARN", "创建主题目录失败 %s: %v（继续用旧目录）", filepath.Dir(to), err)
+		e.log("WARN", l10n.Tr("创建主题目录失败 %s: %v（继续用旧目录）", "failed to create theme folder %s: %v (keeping current folder)"), filepath.Dir(to), err)
 		return from
 	}
 	if err := os.Rename(from, to); err != nil {
-		e.log("WARN", "把 %s 移到 %s 失败：%v（继续用旧目录）",
+		e.log("WARN", l10n.Tr("把 %s 移到 %s 失败：%v（继续用旧目录）", "failed to move %s to %s: %v (keeping current folder)"),
 			filepath.Base(from), filepath.Base(to), err)
 		return from
 	}
 	if e.Store != nil {
 		if n, err := e.Store.RewriteImagePathPrefix(from, to); err == nil && n > 0 {
-			e.log("INFO", "已把 %s 的 %d 条记录改到新位置", filepath.Base(to), n)
+			e.log("INFO", l10n.Tr("已把 %s 的 %d 条记录改到新位置", "updated %d record(s) of %s to the new location"), filepath.Base(to), n)
 		}
 		_ = e.Store.SetPostDir(post.ID, to)
 	}
 	if post != nil {
 		post.Dir = to
 	}
-	e.log("INFO", "目录归位：%s → %s", filepath.Base(from), relUnder(e.BaseDir, to))
+	e.log("INFO", l10n.Tr("目录归位：%s → %s", "folder moved: %s → %s"), filepath.Base(from), relUnder(e.BaseDir, to))
 	return to
 }
 
@@ -429,8 +430,8 @@ func (e *Engine) SyncFolderToTitle(post *store.Post) string {
 	if post == nil {
 		return ""
 	}
-	if post.State == "downloading" {
-		return "正在下载，文件夹改名推迟到停止/完成后自动进行"
+	if post.State == "downloading" || post.State == "queued" {
+		return l10n.Tr("正在下载，文件夹改名推迟到停止/完成后自动进行", "Still downloading — the folder will be renamed automatically after stop/completion")
 	}
 	// 记录的位置已经不在了（早期默认目录、手动搬过家）→ 先把它纠正到实际
 	// 位置，否则下面一律以“不在下载根目录下”为由拒绝改名。
@@ -443,7 +444,7 @@ func (e *Engine) SyncFolderToTitle(post *store.Post) string {
 		if e.Store != nil {
 			_ = e.Store.SetPostDir(post.ID, want)
 		}
-		return "该条目还没有文件夹，下载时会按新名称创建"
+		return l10n.Tr("该条目还没有文件夹，下载时会按新名称创建", "This item has no folder yet; it will be created with the new name")
 	}
 	if samePath(cur, want) {
 		return ""
@@ -452,35 +453,35 @@ func (e *Engine) SyncFolderToTitle(post *store.Post) string {
 	// 的，永远不等于新标题推导的候选。这里直接搬旧目录——但仅限本程序
 	// 管理范围内（BaseDir 下）的目录；用户手工指向外部的保持原样。
 	if !underBase(e.BaseDir, cur) {
-		e.log("WARN", "目录 %s 不在下载根目录下，重命名不搬动（保持原目录）", cur)
-		return "文件夹在下载根目录之外，未改名（保持原目录）"
+		e.log("WARN", l10n.Tr("目录 %s 不在下载根目录下，重命名不搬动（保持原目录）", "folder %s is outside the download root; not moving it (keeping current folder)"), cur)
+		return l10n.Tr("文件夹在下载根目录之外，未改名（保持原目录）", "Folder is outside the download root; not renamed (keeping current folder)")
 	}
 	// 目标被占的三种情况：空壳目录→让位；同名非目录/非空目录→明确告诉用户，
 	// 不能含糊地说“可能被占用”（绝大多数情况其实是重名）
 	if st, err := os.Stat(want); err == nil {
 		if !st.IsDir() {
-			e.log("WARN", "目标位置被同名文件占用：%s（保持原目录）", want)
-			return "目标位置已有同名文件「" + filepath.Base(want) + "」，未改名（保持原目录）"
+			e.log("WARN", l10n.Tr("目标位置被同名文件占用：%s（保持原目录）", "target location is blocked by a file with the same name: %s (keeping current folder)"), want)
+			return l10n.Tr("目标位置已有同名文件「"+filepath.Base(want)+"」，未改名（保持原目录）", "A file named “"+filepath.Base(want)+"” already exists at the target location; not renamed (keeping current folder)")
 		}
 		if !isEmptyDir(want) {
-			e.log("WARN", "目标目录已存在且非空：%s（保持原目录）", want)
-			return "「" + filepath.Base(want) + "」已存在且不为空，未改名（保持原目录）"
+			e.log("WARN", l10n.Tr("目标目录已存在且非空：%s（保持原目录）", "target folder already exists and is not empty: %s (keeping current folder)"), want)
+			return l10n.Tr("「"+filepath.Base(want)+"」已存在且不为空，未改名（保持原目录）", "“"+filepath.Base(want)+"” already exists and is not empty; not renamed (keeping current folder)")
 		}
 		_ = os.Remove(want) // 空壳目录，让位
 	}
 	if hasImageFile(cur) {
 		got := e.moveDir(post, cur, want)
 		if samePath(got, want) {
-			return "文件夹已改名为「" + filepath.Base(got) + "」"
+			return l10n.Tr("文件夹已改名为「"+filepath.Base(got)+"」", "Folder renamed to “"+filepath.Base(got)+"”")
 		}
-		return "文件夹改名失败（可能正被其它程序占用），保持原名「" + filepath.Base(cur) + "」"
+		return l10n.Tr("文件夹改名失败（可能正被其它程序占用），保持原名「"+filepath.Base(cur)+"」", "Failed to rename the folder (it may be in use by another program); keeping “"+filepath.Base(cur)+"”")
 	}
 	// 旧目录没有文件（下载过又清空/从未下载）：直接切到新名
 	post.Dir = want
 	if e.Store != nil {
 		_ = e.Store.SetPostDir(post.ID, want)
 	}
-	return "原文件夹为空，已更新下载位置，之后按新名称创建"
+	return l10n.Tr("原文件夹为空，已更新下载位置，之后按新名称创建", "The old folder was empty; download location updated and will be created with the new name")
 }
 
 // ReconcileStaleDir 纠正陈旧的目录记录：老数据里 post.dir 可能还停在早期
@@ -528,11 +529,11 @@ func (e *Engine) StaleDirTarget(post *store.Post) (string, bool) {
 // 只改数据库指针，不移动任何文件。
 func (e *Engine) adoptDir(post *store.Post, cur, want string) bool {
 	if n, err := e.Store.RewriteImagePathPrefix(cur, want); err == nil && n > 0 {
-		e.log("INFO", "已把 %d 条图片记录改到实际位置", n)
+		e.log("INFO", l10n.Tr("已把 %d 条图片记录改到实际位置", "moved %d image record(s) to the actual location"), n)
 	}
 	_ = e.Store.SetPostDir(post.ID, want)
 	post.Dir = want
-	e.log("INFO", "目录记录已纠正：%s", relUnder(e.BaseDir, want))
+	e.log("INFO", l10n.Tr("目录记录已纠正：%s", "folder record corrected: %s"), relUnder(e.BaseDir, want))
 	return true
 }
 
@@ -622,3 +623,29 @@ func hasImageFile(dir string) bool {
 
 // SanitizeDirName 导出目录名清洗（ThreadDir 等外部推导目录名时与引擎保持一致）。
 func SanitizeDirName(s string) string { return sanitizeDirName(s) }
+
+// PostHasLocalImages 报告这个帖子的目录里是否已经有下载好的图片。
+// 只读：不建目录、不搬文件、不碰网络。
+// 磁盘恢复线程用它决定要不要为了"比对文件名"去把整帖的图片页都请求一遍——
+// 一个从没下载过的帖子（目录不存在或空）根本没有可恢复的东西，以前却照样
+// 全量预解析，启动时就会连撞图床的人机验证页面。
+func (e *Engine) PostHasLocalImages(post *store.Post) bool {
+	if post == nil {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, d := range []string{strings.TrimSpace(post.Dir), e.wantDir(post)} {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		if hasImageFile(d) {
+			return true
+		}
+		// 历史遗留的 主题\主题 两层结构：外层只套一个同名子目录
+		if inner := sameNameNested(d); inner != "" && hasImageFile(inner) {
+			return true
+		}
+	}
+	return false
+}

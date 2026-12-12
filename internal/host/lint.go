@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/antchfx/xpath"
+
+	"viperipper/internal/l10n"
 )
 
 // LintIssue 一条体检结论。Level: error（规则必然跑不通）/ warn（可能有问题）。
@@ -28,23 +30,11 @@ var knownVars = map[string]bool{
 	"body": true,
 }
 
-// uiLang 决定体检/校验消息用哪种语言（"zh" / "en"）。由 App.SetUILang 同步。
-var uiLang = "zh"
-
-// SetLang 设置后端生成文案的语言。
-func SetLang(l string) {
-	if l == "en" || l == "zh" {
-		uiLang = l
-	}
-}
+// SetLang 设置后端生成文案的语言（转发到 l10n，与全局语言同步）。
+func SetLang(l string) { l10n.SetLang(l) }
 
 // pick 按当前语言选中文或英文。
-func pick(zh, en string) string {
-	if uiLang == "en" {
-		return en
-	}
-	return zh
-}
+func pick(zh, en string) string { return l10n.Tr(zh, en) }
 
 // LintRules 体检一组规则，按规则顺序返回问题列表。
 func LintRules(rules []*Rule) []LintIssue {

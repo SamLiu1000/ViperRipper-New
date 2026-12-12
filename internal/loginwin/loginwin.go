@@ -22,6 +22,8 @@ import (
 
 	"github.com/wailsapp/go-webview2/pkg/edge"
 	"golang.org/x/sys/windows"
+
+	"viperipper/internal/l10n"
 )
 
 var (
@@ -105,7 +107,7 @@ func (w *loginWindow) diag(msg string) {
 		return
 	}
 	w.lastDiag = msg
-	w.log("INFO", "网页登录诊断："+msg)
+	w.log("INFO", l10n.Tr("网页登录诊断：", "web login diagnostics: ")+msg)
 }
 
 func (w *loginWindow) log(level, msg string) {
@@ -136,7 +138,7 @@ func Open(dataPath, forumHost, startURL, proxyAddr, title string, onState func([
 	mu.Lock()
 	if current != nil {
 		mu.Unlock()
-		return fmt.Errorf("网页窗口已打开，请先完成或关闭它")
+		return fmt.Errorf("%s", l10n.Tr("网页窗口已打开，请先完成或关闭它", "the web login window is already open — finish or close it first"))
 	}
 	w := &loginWindow{forumHost: forumHost, proxyAddr: proxyAddr, title: title, onState: onState, onLog: onLog}
 	current = w
@@ -147,7 +149,7 @@ func Open(dataPath, forumHost, startURL, proxyAddr, title string, onState func([
 		defer runtime.UnlockOSThread()
 		defer func() {
 			if r := recover(); r != nil {
-				w.log("ERROR", fmt.Sprintf("网页登录窗口异常：%v", r))
+				w.log("ERROR", fmt.Sprintf(l10n.Tr("网页登录窗口异常：%v", "web login window error: %v"), r))
 			}
 			mu.Lock()
 			if current == w {
@@ -175,7 +177,7 @@ func (w *loginWindow) run(dataPath, startURL string) {
 
 	winTitle := w.title
 	if winTitle == "" {
-		winTitle = "网页登录 — 登录完成后直接关闭本窗口"
+		winTitle = l10n.Tr("网页登录 — 登录完成后直接关闭本窗口", "Web Login — close this window when you finish logging in")
 	}
 	title, _ := windows.UTF16PtrFromString(winTitle)
 	sx, _, _ := procGetSysMetr.Call(0)
@@ -204,7 +206,7 @@ func (w *loginWindow) run(dataPath, startURL string) {
 			"--proxy-server="+w.proxyAddr)
 	}
 	chr.SetErrorCallback(func(err error) {
-		w.log("ERROR", "WebView2 环境错误："+err.Error())
+		w.log("ERROR", l10n.Tr("WebView2 环境错误：", "WebView2 environment error: ")+err.Error())
 	})
 	chr.MessageCallback = func(message string, sender *edge.ICoreWebView2, args *edge.ICoreWebView2WebMessageReceivedEventArgs) {
 	}
@@ -294,7 +296,7 @@ func wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 func (w *loginWindow) comHarvest() {
 	defer func() {
 		if r := recover(); r != nil {
-			w.log("ERROR", fmt.Sprintf("网页登录 cookie 读取异常：%v", r))
+			w.log("ERROR", fmt.Sprintf(l10n.Tr("网页登录 cookie 读取异常：%v", "web login cookie read error: %v"), r))
 		}
 	}()
 	if w.chr == nil || w.onState == nil {
@@ -304,9 +306,9 @@ func (w *loginWindow) comHarvest() {
 		if _, err := os.Stat(logoutSignalPath); err == nil {
 			os.Remove(logoutSignalPath)
 			if err := w.chr.CallDevToolsProtocol("Network.clearBrowserCookies", "{}", func(errCode int, result string) {
-				w.log("INFO", "已清除网页登录 cookie")
+				w.log("INFO", l10n.Tr("已清除网页登录 cookie", "web login cookies cleared"))
 			}); err != nil {
-				w.diag("清除网页 cookie 失败：" + err.Error())
+				w.diag(l10n.Tr("清除网页 cookie 失败：", "failed to clear web cookies: ") + err.Error())
 			}
 			w.lastRaw = ""
 		}
@@ -317,25 +319,25 @@ func (w *loginWindow) comHarvest() {
 	}
 	w.hostOnly = hostOnly
 	if w.lastRaw == "" {
-		w.diag("cookie 轮询已启动")
+		w.diag(l10n.Tr("cookie 轮询已启动", "cookie polling started"))
 	}
 	methods := []string{"Network.getAllCookies", "Storage.getCookies", "Network.getCookies"}
 	var runQuery func(idx int)
 	runQuery = func(idx int) {
 		if idx >= len(methods) {
-			w.diag("所有 CDP cookie 查询方法均失败")
+			w.diag(l10n.Tr("所有 CDP cookie 查询方法均失败", "all CDP cookie query methods failed"))
 			return
 		}
 		err := w.chr.CallDevToolsProtocol(methods[idx], "{}", func(errCode int, result string) {
 			if errCode != 0 && idx < len(methods)-1 {
-				w.diag("CDP " + methods[idx] + " 不可用(code=" + fmt.Sprint(errCode) + ")，尝试下一个")
+				w.diag("CDP " + methods[idx] + " " + l10n.Tr("不可用(code=", "unavailable (code=") + fmt.Sprint(errCode) + l10n.Tr(")，尝试下一个", "), trying the next one"))
 				runQuery(idx + 1)
 				return
 			}
 			w.handleCDPResult(errCode, result)
 		})
 		if err != nil {
-			w.diag("CDP " + methods[idx] + " 发起失败：" + err.Error())
+			w.diag("CDP " + methods[idx] + " " + l10n.Tr("发起失败：", "call failed: ") + err.Error())
 			runQuery(idx + 1)
 		}
 	}
@@ -345,11 +347,11 @@ func (w *loginWindow) comHarvest() {
 func (w *loginWindow) handleCDPResult(errCode int, result string) {
 	defer func() {
 		if r := recover(); r != nil {
-			w.log("ERROR", fmt.Sprintf("网页登录 CDP 回调异常：%v", r))
+			w.log("ERROR", fmt.Sprintf(l10n.Tr("网页登录 CDP 回调异常：%v", "web login CDP callback panic: %v"), r))
 		}
 	}()
 	if errCode != 0 {
-		w.diag(fmt.Sprintf("CDP 调用失败 code=%d", errCode))
+		w.diag(fmt.Sprintf(l10n.Tr("CDP 调用失败 code=%d", "CDP call failed code=%d"), errCode))
 		return
 	}
 	var resp struct {
@@ -383,7 +385,7 @@ func (w *loginWindow) handleCDPResult(errCode int, result string) {
 		names = append(names, c.Name+"="+c.Value)
 	}
 	if len(cookies) == 0 {
-		w.diag("profile 里还没有论坛 cookie")
+		w.diag(l10n.Tr("profile 里还没有论坛 cookie", "no forum cookies in the profile yet"))
 		return
 	}
 	sort.Strings(names)
@@ -425,7 +427,7 @@ func (w *loginWindow) fetchUA() {
 				return
 			}
 			w.ua = ua
-			w.log("INFO", "窗口 UA："+ua)
+			w.log("INFO", l10n.Tr("窗口 UA：", "window UA: ")+ua)
 			if w.onState != nil && len(w.lastCookies) > 0 {
 				w.onState(w.lastCookies, ua)
 			}

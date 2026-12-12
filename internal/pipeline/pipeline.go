@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"viperipper/internal/cfguard"
 	"viperipper/internal/host"
+	"viperipper/internal/l10n"
 	"viperipper/internal/proxy"
 	"viperipper/internal/store"
 )
@@ -141,7 +143,12 @@ func (e *Engine) ApplySettings(posts, hostConc, retries, timeoutSec int) {
 	e.HostConcurrent = hostConc
 	e.MaxRetries = retries
 	e.TimeoutSec = timeoutSec
-	e.global = semaphore.NewWeighted(int64(posts))
+	// 有任务在跑（包括还在排队等槽位的）时绝对不能换信号量对象：排队中的
+	// goroutine 等的是旧对象，换掉之后没人会再 Release 它，那些帖子就永久
+	// 卡在"队列中"。等全部空闲了再按新值重建。
+	if len(e.running) == 0 {
+		e.global = semaphore.NewWeighted(int64(posts))
+	}
 	// reset per-host semaphores with the new size
 	e.perHost = map[string]*semaphore.Weighted{}
 }
@@ -203,6 +210,14 @@ func (e *Engine) Start(ids ...int64) {
 		rc.ctx, rc.cancel = context.WithCancel(rc.ctx)
 		e.ctxs[id] = rc
 		e.mu.Unlock()
+		// "队列中"：点了开始，但真正开工还要等全局并发槽位（设置里的
+		// 同时下载帖子数）。先落一个 queued 状态，否则这些帖子在界面上
+		// 一直显示"未开始"，看起来像点了没反应。runPost 拿到槽位后会
+		// 立刻改成 downloading。
+		e.Store.SetPostStatus(id, "queued")
+		if e.OnPostStatus != nil {
+			e.OnPostStatus(id, "queued")
+		}
 		e.wg.Add(1)
 		go func(rowID int64, pctx context.Context) {
 			defer e.wg.Done()
@@ -227,6 +242,19 @@ func (e *Engine) proxyFor() func(*http.Request) (*url.URL, error) {
 		return f
 	}
 	return proxy.Func()
+}
+
+// clearQueued 把"排队中"的状态退回去：排队阶段被用户停下（还没开始下
+// 任何一张图）时，帖子应该显示已暂停，而不是一直停在"队列中"。
+func (e *Engine) clearQueued(rowID int64) {
+	p, err := e.Store.GetPost(rowID)
+	if err != nil || p == nil || p.State != "queued" {
+		return
+	}
+	e.Store.SetPostStatus(rowID, "paused")
+	if e.OnPostStatus != nil {
+		e.OnPostStatus(rowID, "paused")
+	}
 }
 
 // ResolvePost fills direct URLs (and original names) for a post's pending
@@ -335,10 +363,20 @@ func (e *Engine) ctxFor(rowID int64) context.Context {
 }
 
 func (e *Engine) runPost(ctx context.Context, rowID int64) {
-	if err := e.global.Acquire(ctx, 1); err != nil {
+	// 拿到手的信号量对象要留住：e.global 可能在等待期间被 ApplySettings 换掉，
+	// 若 Release 时再读字段就会释放到另一个对象上——旧对象永远不归还，其余
+	// 排队等槽位的帖子就永久停在"队列中"。
+	e.mu.Lock()
+	sem := e.global
+	e.mu.Unlock()
+	if err := sem.Acquire(ctx, 1); err != nil {
+		e.clearQueued(rowID) // 排队期间被停：别把帖子留在"队列中"
 		return
 	}
-	defer e.global.Release(1)
+	defer sem.Release(1)
+	// 任何提前返回都不能把帖子丢在"队列中"（正常流程里状态早就变成
+	// downloading / paused / done，clearQueued 只对还是 queued 的生效）
+	defer e.clearQueued(rowID)
 
 	// stopped while queued for a global slot
 	e.mu.Lock()
@@ -374,7 +412,7 @@ func (e *Engine) runPost(ctx context.Context, rowID int64) {
 		if f := strings.TrimSpace(e.ResolveForum(post)); f != "" {
 			post.Forum = f
 			_ = e.Store.SetPostForum(post.ID, f)
-			e.log("INFO", "补记板块：post #%d → %s", post.ForumPostID, f)
+			e.log("INFO", l10n.Tr("补记板块：post #%d → %s", "backfilled forum: post #%d → %s"), post.ForumPostID, f)
 		}
 	}
 	// 数据库里"已完成"不等于磁盘上还在。用户手动删过图集目录、或清理过
@@ -385,7 +423,7 @@ func (e *Engine) runPost(ctx context.Context, rowID int64) {
 	if e.OnPostStatus != nil {
 		e.OnPostStatus(rowID, "downloading")
 	}
-	e.log("INFO", "开始下载 post #%d（%s，共 %d 图）", post.ForumPostID, post.Title, len(imgs))
+	e.log("INFO", l10n.Tr("开始下载 post #%d（%s，共 %d 图）", "downloading post #%d (%s, %d image(s))"), post.ForumPostID, post.Title, len(imgs))
 
 	// pre-resolve: fill direct URLs for pending images concurrently.
 	// 抓取原文件名开启时跳过全量预解析——每张图的解析（页面 GET+POST）很慢，
@@ -394,7 +432,7 @@ func (e *Engine) runPost(ctx context.Context, rowID int64) {
 	if !e.FetchOrigName {
 		e.preResolve(ctx, imgs)
 	} else {
-		e.log("INFO", "已开启抓取原文件名：边解析边下载")
+		e.log("INFO", "%s", l10n.Tr("已开启抓取原文件名：边解析边下载", "original-filename fetching is on: resolving and downloading in a pipeline"))
 	}
 
 	dir := e.EnsurePostDir(post)
@@ -404,7 +442,7 @@ func (e *Engine) runPost(ctx context.Context, rowID int64) {
 		_ = e.Store.SetPostDir(post.ID, dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		e.log("ERROR", "创建目录失败 %s: %v", dir, err)
+		e.log("ERROR", l10n.Tr("创建目录失败 %s: %v", "failed to create folder %s: %v"), dir, err)
 		e.Store.SetPostStatus(rowID, "error")
 		if e.OnPostStatus != nil {
 			e.OnPostStatus(rowID, "error")
@@ -466,13 +504,13 @@ spawnDone:
 		if e.OnPostStatus != nil {
 			e.OnPostStatus(rowID, "paused")
 		}
-		e.log("INFO", "post #%d 已暂停（%d/%d/%d）", post.ForumPostID, done, failed, len(final))
+		e.log("INFO", l10n.Tr("post #%d 已暂停（%d/%d/%d）", "post #%d paused (%d/%d/%d)"), post.ForumPostID, done, failed, len(final))
 	case failed > 0 && done+failed == len(final):
 		e.Store.SetPostStatus(rowID, "error")
 		if e.OnPostStatus != nil {
 			e.OnPostStatus(rowID, "error")
 		}
-		e.log("WARN", "post #%d 完成但有 %d 个失效链接（%d/%d/%d）", post.ForumPostID, failed, done, failed, len(final))
+		e.log("WARN", l10n.Tr("post #%d 完成但有 %d 个失效链接（%d/%d/%d）", "post #%d finished with %d dead link(s) (%d/%d/%d)"), post.ForumPostID, failed, done, failed, len(final))
 	case done == len(final):
 		e.Store.SetPostStatus(rowID, "done")
 		if e.OnPostStatus != nil {
@@ -481,7 +519,7 @@ spawnDone:
 		if e.OnPostDone != nil {
 			e.OnPostDone(rowID, post.ForumPostID)
 		}
-		e.log("INFO", "post #%d 下载完成（%d 图）", post.ForumPostID, len(final))
+		e.log("INFO", l10n.Tr("post #%d 下载完成（%d 图）", "post #%d downloaded (%d image(s))"), post.ForumPostID, len(final))
 	default:
 		e.Store.SetPostStatus(rowID, "paused")
 		if e.OnPostStatus != nil {
@@ -527,7 +565,7 @@ func (e *Engine) recheckDone(rowID int64, imgs []store.Image) []store.Image {
 	}
 	if reset > 0 {
 		e.Store.Flush() // so downloadImage's re-read sees "pending"
-		e.log("INFO", "post #%d 有 %d 张图片在磁盘上已不存在，重新排队下载", rowID, reset)
+		e.log("INFO", l10n.Tr("post #%d 有 %d 张图片在磁盘上已不存在，重新排队下载", "post #%d: %d image file(s) missing on disk, re-queued for download"), rowID, reset)
 	}
 	return imgs
 }
@@ -550,7 +588,7 @@ func (e *Engine) preResolve(ctx context.Context, imgs []store.Image) {
 		}
 	}
 	if total > 0 {
-		e.log("INFO", "预解析 %d 张图片页…", total)
+		e.log("INFO", l10n.Tr("预解析 %d 张图片页…", "pre-resolving %d image page(s)…"), total)
 	}
 	var wg sync.WaitGroup
 	lim := make(chan struct{}, e.maxResolveWorkers())
@@ -569,7 +607,7 @@ func (e *Engine) preResolve(ctx context.Context, imgs []store.Image) {
 		go func() {
 			defer func() {
 				if n := atomic.AddInt32(&done, 1); n%20 == 0 || int(n) == int(total) {
-					e.log("INFO", "预解析进度 %d/%d", n, total)
+					e.log("INFO", l10n.Tr("预解析进度 %d/%d", "pre-resolve progress %d/%d"), n, total)
 				}
 			}()
 			defer wg.Done()
@@ -589,7 +627,7 @@ func (e *Engine) preResolve(ctx context.Context, imgs []store.Image) {
 				return
 			}
 			if err != nil {
-				e.log("WARN", "解析失败 %s: %v", img.PageURL, err)
+				e.log("WARN", l10n.Tr("解析失败 %s: %v", "failed to resolve %s: %v"), img.PageURL, err)
 				return
 			}
 			name := res.Filename
@@ -713,7 +751,12 @@ func (e *Engine) downloadImage(ctx context.Context, rowID int64, post *store.Pos
 
 	var lastErr error
 	referer := e.Hosts.DownloadReferer(img.PageURL)
-	for attempt := 0; attempt < e.MaxRetries; attempt++ {
+	// 代理瞬断（切节点 / 重载配置那几百毫秒端口不接连接）额外给 2 次机会，
+	// 不占用用户设置的正常重试次数——否则一次切节点就把整批图判成死链，
+	// 下一轮"验证通过自动重下"又把它们全翻出来重试。
+	attempts := e.MaxRetries
+	proxyRetries := 0
+	for attempt := 0; attempt < attempts; attempt++ {
 		e.mu.Lock()
 		sf := e.stopFlag[rowID]
 		e.mu.Unlock()
@@ -727,7 +770,10 @@ func (e *Engine) downloadImage(ctx context.Context, rowID int64, post *store.Pos
 		if attempt > 0 {
 			var backoff time.Duration
 			var ph *placeholderError
-			if errors.As(lastErr, &ph) {
+			if isProxyDialError(lastErr) {
+				// 代理还没缓过来，等长一点（5s / 10s）再试
+				backoff = time.Duration(5*attempt) * time.Second
+			} else if errors.As(lastErr, &ph) {
 				// 被判盗链时快重试没用：imagetwist 的拦截按时间窗生效，
 				// 于是拉长间隔，并改用图片页地址当 Referer 再试。
 				backoff = time.Duration(8*attempt) * time.Second
@@ -747,7 +793,7 @@ func (e *Engine) downloadImage(ctx context.Context, rowID int64, post *store.Pos
 				return
 			}
 		}
-		n, err := e.fetchToFile(ctx, direct, target, img.ID, post.ForumPostID, referer)
+		n, err := e.fetchToFile(ctx, direct, img.PageURL, target, img.ID, post.ForumPostID, referer)
 		if err == nil {
 			e.Store.QueueImageState(img.ID, "done", n, target, "", 0)
 			if e.OnImageEvent != nil {
@@ -756,11 +802,16 @@ func (e *Engine) downloadImage(ctx context.Context, rowID int64, post *store.Pos
 			return
 		}
 		lastErr = err
-		e.log("WARN", "post #%d 第 %d 次尝试失败 %s: %v", post.ForumPostID, attempt+1, name, err)
+		e.log("WARN", l10n.Tr("post #%d 第 %d 次尝试失败 %s: %v", "post #%d attempt %d failed for %s: %v"), post.ForumPostID, attempt+1, name, err)
 		// 人机验证：重试只会被同样挡住（还可能把 IP 关更久），立刻收手等用户处理
 		var chal *cfguard.Challenge
 		if errors.As(err, &chal) {
 			break
+		}
+		// 代理瞬断：额外再给两次机会（上面 backoff 会给 5s/10s 的等待）
+		if isProxyDialError(err) && proxyRetries < 2 {
+			proxyRetries++
+			attempts++
 		}
 	}
 	// dead link (404/410): the cached direct url is stale — clear it so a
@@ -768,11 +819,25 @@ func (e *Engine) downloadImage(ctx context.Context, rowID int64, post *store.Pos
 	if lastErr != nil && (strings.Contains(lastErr.Error(), "HTTP 404") || strings.Contains(lastErr.Error(), "HTTP 410")) {
 		e.Store.ExecImageUpdate(img.ID, "", "")
 	}
-	msg := "未知错误"
+	msg := l10n.Tr("未知错误", "unknown error")
 	if lastErr != nil {
 		msg = lastErr.Error()
 	}
 	e.fail(rowID, img, msg)
+}
+
+// isProxyDialError 判断错误是不是"本地代理端瞬时不可用"这类可恢复错误。
+// 典型场景：切节点 / 重载配置的那几百毫秒里，xray 端口不接新连接，Go 直接
+// 返回 proxyconnect ... refused。这不是死链，不能当成永久失败。
+func isProxyDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "proxyconnect") ||
+		strings.Contains(s, "connectex:") ||
+		strings.Contains(s, "connection refused") ||
+		strings.Contains(s, "actively refused it")
 }
 
 func (e *Engine) fail(rowID int64, img store.Image, msg string) {
@@ -780,7 +845,7 @@ func (e *Engine) fail(rowID int64, img store.Image, msg string) {
 	if e.OnImageEvent != nil {
 		e.OnImageEvent(rowID, img.ID)
 	}
-	e.log("ERROR", "post #%d 图片 %d 失败：%s（%s）", rowID, img.Seq, img.PageURL, msg)
+	e.log("ERROR", l10n.Tr("post #%d 图片 %d 失败：%s（%s）", "post #%d image %d failed: %s (%s)"), rowID, img.Seq, img.PageURL, msg)
 }
 
 var reImgExt = regexp.MustCompile(`(?i)\.(jpe?g|png|gif|webp|bmp)(\?.*)?$`)
@@ -794,7 +859,7 @@ type placeholderError struct {
 }
 
 func (e *placeholderError) Error() string {
-	return "图床返回了防盗链占位图而非原图（" + e.detail + "），已丢弃并重试"
+	return l10n.Tr("图床返回了防盗链占位图而非原图（", "the host returned a hotlink placeholder instead of the image (") + e.detail + l10n.Tr("），已丢弃并重试", "); discarded and retrying")
 }
 
 // kindOfHead sniffs the container format from magic bytes.
@@ -839,17 +904,34 @@ func extOf(u string) string {
 	return ".jpg"
 }
 
-func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgID int64, postID int64, referer string) (int64, error) {
-	// 该站刚拦过、还没过验证：直接返回，不再发请求（重试只会关更久）
-	if err := cfguard.ShortCircuit(directURL); err != nil {
+func (e *Engine) fetchToFile(ctx context.Context, directURL, pageURL, target string, imgID int64, postID int64, referer string) (int64, error) {
+	// 该站刚拦过、还没过验证：直接返回，不再发请求（重试只会关更久）。
+	// pageURL 只用于"验证窗口该打开哪个页面"：直链本身是图片文件，丢给
+	// 浏览器会被当成下载任务，用户反而多下一个原图。
+	if err := cfguard.ShortCircuitFor(directURL, pageURL); err != nil {
 		return 0, err
 	}
 	if e.ExistingFilePolicy == "overwrite" {
 		os.Remove(target)
 	}
+	// 注意这里**不能**用 http.Client.Timeout：它管的是"整个请求（含读完
+	// 正文）"的时长。原图动辄几 MB，慢线路/代理上十几秒很正常，整请求超时
+	// 会把本来能下完的图判死 → 同一张图反复重试还失败（日志里那种
+	// "context deadline exceeded while reading body"）。
+	// 改成：连接/首包超时用 Transport 控；正文用"空闲超时"——只要还在收数据
+	// 就继续，卡住 timeoutSec 秒才放弃。
+	netTimeout := time.Duration(e.TimeoutSec) * time.Second
+	if netTimeout <= 0 {
+		netTimeout = 10 * time.Second
+	}
 	client := &http.Client{
-		Timeout:   time.Duration(e.TimeoutSec) * time.Second,
-		Transport: &http.Transport{Proxy: e.proxyFor()},
+		Transport: &http.Transport{
+			Proxy:                 e.proxyFor(),
+			DialContext:           (&net.Dialer{Timeout: netTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   netTimeout,
+			ResponseHeaderTimeout: netTimeout,
+			MaxIdleConnsPerHost:   4,
+		},
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", directURL, nil)
 	if err != nil {
@@ -871,18 +953,18 @@ func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgI
 	if resp.StatusCode/100 != 2 {
 		// 先看是不是“人机验证”拦截页：是的话要给用户明确的提示，而不是 HTTP 403
 		prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		if cerr := cfguard.DetectChallenge(directURL, resp.StatusCode, resp.Header, prefix); cerr != nil {
+		if cerr := cfguard.DetectChallengeFor(directURL, pageURL, resp.StatusCode, resp.Header, prefix); cerr != nil {
 			return 0, cerr
 		}
 		if resp.StatusCode == 404 || resp.StatusCode == 410 {
-			return 0, fmt.Errorf("HTTP %d（链接已失效）", resp.StatusCode)
+			return 0, fmt.Errorf(l10n.Tr("HTTP %d（链接已失效）", "HTTP %d (link is dead)"), resp.StatusCode)
 		}
 		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	// 挑战页有时也用 200 + 一坨 JS 返回：正文当图片存下去必然是坏文件
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 		prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		if cerr := cfguard.DetectChallenge(directURL, resp.StatusCode, resp.Header, prefix); cerr != nil {
+		if cerr := cfguard.DetectChallengeFor(directURL, pageURL, resp.StatusCode, resp.Header, prefix); cerr != nil {
 			return 0, cerr
 		}
 		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), resp.Body))
@@ -904,12 +986,21 @@ func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgI
 		return 0, err
 	}
 	total := resp.ContentLength
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 64*1024)
 	var n int64
 	lastReport := time.Now()
+	// 空闲超时：超过 netTimeout 一个字节都没收到就掐掉这次请求（关 body 让
+	// 阻塞中的 Read 立刻返回），而不是按"总耗时"判死。
+	var idleExpired atomic.Bool
+	idleTimer := time.AfterFunc(netTimeout, func() {
+		idleExpired.Store(true)
+		resp.Body.Close()
+	})
+	defer idleTimer.Stop()
 	for {
 		r, rerr := resp.Body.Read(buf)
 		if r > 0 {
+			idleTimer.Reset(netTimeout)
 			if _, werr := f.Write(buf[:r]); werr != nil {
 				f.Close()
 				os.Remove(tmp)
@@ -927,6 +1018,9 @@ func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgI
 		if rerr != nil {
 			f.Close()
 			os.Remove(tmp)
+			if idleExpired.Load() {
+				return 0, fmt.Errorf(l10n.Tr("%v 没有收到数据（空闲超时）", "no data received for %v (idle timeout)"), netTimeout)
+			}
 			return 0, rerr
 		}
 	}
@@ -937,17 +1031,22 @@ func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgI
 		os.Remove(tmp)
 		return 0, err
 	}
+	if idleExpired.Load() {
+		// 收尾时正好被空闲超时掐断：宁可当失败重试，也别留半张坏图
+		os.Remove(tmp)
+		return 0, fmt.Errorf(l10n.Tr("%v 没有收到数据（空闲超时）", "no data received for %v (idle timeout)"), netTimeout)
+	}
 	// server said more than it sent → truncated download
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		os.Remove(tmp)
-		return 0, fmt.Errorf("下载不完整（%d/%d 字节）", n, resp.ContentLength)
+		return 0, fmt.Errorf(l10n.Tr("下载不完整（%d/%d 字节）", "incomplete download (%d/%d bytes)"), n, resp.ContentLength)
 	}
 	// 有些图床会把完整的图片后面再拼一段 HTML（中间页/反爬提示），浏览器
 	// 会忽略尾巴照常显示，但严格校验会判成“格式损坏”。这里先把多余的尾巴
 	// 截掉，再按正常流程校验（文件也因此保持干净）。
 	if sz, cut := trimTrailingJunk(tmp); cut > 0 {
 		n = sz
-		e.log("INFO", "%s 响应尾部多了 %d 字节非图片数据，已截断", filepath.Base(target), cut)
+		e.log("INFO", l10n.Tr("%s 响应尾部多了 %d 字节非图片数据，已截断", "%s: trimmed %d trailing byte(s) of non-image data"), filepath.Base(target), cut)
 	}
 	// 防盗链占位图识别：扩展名要的是 JPEG，服务端却回了一小块 PNG/GIF，
 	// 那基本就是 imagetwist 这类图床的拦截图。判成失败而不是“下载成功”，
@@ -955,13 +1054,13 @@ func (e *Engine) fetchToFile(ctx context.Context, directURL, target string, imgI
 	if isPlaceholderFile(tmp, target) {
 		kind, want := fileKind(tmp), kindOfExt(target)
 		os.Remove(tmp)
-		return 0, &placeholderError{detail: fmt.Sprintf("期望 %s，实收 %s，%d 字节", want, kind, n)}
+		return 0, &placeholderError{detail: fmt.Sprintf(l10n.Tr("期望 %s，实收 %s，%d 字节", "expected %s, got %s, %d bytes"), want, kind, n)}
 	}
 	// corrupt-image self-check: a file that fails the head/tail validation
 	// would be re-skipped forever, so treat it as a failed download
 	if !validImageFile(tmp) {
 		os.Remove(tmp)
-		return 0, fmt.Errorf("图片数据不完整或格式损坏")
+		return 0, fmt.Errorf("%s", l10n.Tr("图片数据不完整或格式损坏", "image data is incomplete or corrupted"))
 	}
 	// atomic rename onto final name
 	if err := os.Rename(tmp, target); err != nil {
@@ -1202,7 +1301,7 @@ func (e *Engine) RepairPlaceholders() (int, error) {
 		e.Store.QueueImageState(v.id, "pending", 0, "", "", 0)
 	}
 	if len(victims) > 0 {
-		e.log("WARN", "已识别并重置 %d 张防盗链占位图（内容与扩展名不符），下次下载会重新抓取", len(victims))
+		e.log("WARN", l10n.Tr("已识别并重置 %d 张防盗链占位图（内容与扩展名不符），下次下载会重新抓取", "detected and reset %d hotlink placeholder image(s) (content does not match the extension); they will be re-fetched on the next download"), len(victims))
 	}
 	return len(victims), nil
 }

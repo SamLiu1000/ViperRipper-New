@@ -9,7 +9,13 @@ export function AddLinks(arg1:string):Promise<main.ImportResult>;
 
 export function BeepDone():Promise<void>;
 
+export function CancelChallengeBatch():Promise<void>;
+
+export function ChallengeHosts():Promise<Array<string>>;
+
 export function ClearFloorCache(arg1:number):Promise<void>;
+
+export function ClearLogs():Promise<void>;
 
 export function ClearPosts(arg1:string):Promise<void>;
 
@@ -85,6 +91,8 @@ export function NotifyCloseAskShown():Promise<void>;
 
 export function OpenBrowser(arg1:string):Promise<void>;
 
+export function OpenChallengeAll():Promise<string>;
+
 export function OpenChallengeWindow(arg1:string,arg2:string):Promise<string>;
 
 export function OpenPath(arg1:string):Promise<string>;
@@ -103,11 +111,17 @@ export function PromotePostRecover(arg1:number):Promise<void>;
 
 export function Quit():Promise<void>;
 
+export function RandomFloorThumb(arg1:number,arg2:Array<number>):Promise<Array<Record<string, any>>>;
+
+export function RandomPostPreview(arg1:Array<number>):Promise<Array<Record<string, any>>>;
+
 export function RefreshPosts(arg1:Array<number>):Promise<Array<store.Post>>;
 
 export function RenamePost(arg1:number,arg2:string):Promise<string>;
 
 export function RenameThread(arg1:number,arg2:string):Promise<string>;
+
+export function RequestFloorTexts(arg1:number,arg2:Array<number>):Promise<void>;
 
 export function RetryFailed(arg1:number):Promise<void>;
 
@@ -122,8 +136,6 @@ export function SaveWindowSize():Promise<void>;
 export function SetExtBridge(arg1:boolean,arg2:number):Promise<Record<string, any>>;
 
 export function SetHostsDir(arg1:string,arg2:boolean):Promise<Record<string, any>>;
-
-export function SetPostDir(arg1:number,arg2:string):Promise<void>;
 
 export function SetUILang(arg1:string):Promise<void>;
 
@@ -140,5 +152,7 @@ export function StopPosts(arg1:Array<number>):Promise<void>;
 export function ThreadDir(arg1:number):Promise<string>;
 
 export function Version():Promise<string>;
+
+export function WarmFloorThumbs(arg1:number,arg2:Array<number>):Promise<void>;
 
 export function WriteClipboard(arg1:string):Promise<void>;

@@ -187,6 +187,28 @@ func (c *Client) assembleThread(threadID int64, title string, floors []Floor) *T
 // ParseFloorPage 导出单页楼层解析，供楼层选择器的分批加载通道使用。
 func (c *Client) ParseFloorPage(page string) []Floor { return parseFloorPage(page) }
 
+// FetchThreadThumb 只抓主题第一页，取第一个有图楼层的首图 URL（优先缩略图）。
+// 给下载列表的主题行做预览：没选楼层也能显示图。抓不到（无图/网络错）返回空串。
+func (c *Client) FetchThreadThumb(threadID int64) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	page, _, err := c.FetchPage(ctx, c.ThreadPageURL(threadID))
+	if err != nil {
+		return ""
+	}
+	for _, f := range c.ParseFloorPage(page) {
+		for _, im := range f.Images {
+			if im.Thumb != "" {
+				return im.Thumb
+			}
+			if im.Main != "" {
+				return im.Main
+			}
+		}
+	}
+	return ""
+}
+
 // FetchThreadHTML 抓主题 HTML 页解析楼层（vr.php 无权限时的回退）。
 func (c *Client) FetchThreadHTML(threadID int64) *ThreadRef {
 	var floors []Floor

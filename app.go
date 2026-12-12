@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,9 +15,11 @@ import (
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -26,6 +29,7 @@ import (
 	"viperipper/internal/forum"
 	"viperipper/internal/host"
 	"viperipper/internal/hub"
+	"viperipper/internal/l10n"
 	"viperipper/internal/loginwin"
 	"viperipper/internal/pipeline"
 	"viperipper/internal/proxy"
@@ -35,17 +39,27 @@ import (
 
 // App is the bridge between the Vue/JS frontend and the Go core.
 type App struct {
-	ctx          context.Context
-	Store        *store.Store
-	Hosts        *host.Registry
-	Forum        *forum.Client
-	Pipe         *pipeline.Engine
-	Hub          *hub.Hub
-	Settings     *settings.Manager
-	dataDir      string
+	ctx      context.Context
+	Store    *store.Store
+	Hosts    *host.Registry
+	Forum    *forum.Client
+	Pipe     *pipeline.Engine
+	Hub      *hub.Hub
+	Settings *settings.Manager
+	dataDir  string
+	// winReady 启动时"恢复上次窗口尺寸"完成之前为 false。WebView2 首次布局
+	// 会触发一次 resize，前端 600ms 防抖后正好赶在恢复之前把默认的
+	// 1280x860 写回数据库，把用户上次的尺寸冲掉——恢复时读到的已经是默认值。
+	winReady atomic.Bool
+
 	webLoginMu   sync.Mutex
 	webLoginCmd  *exec.Cmd
 	logoutSignal string
+
+	// 批量人机验证：点了"全部依次验证"之后还剩哪些域名要依次开窗口。
+	// 一个窗口关掉（且当前域名确实过了）才会开下一个。
+	chBatchMu sync.Mutex
+	chBatch   []cfguard.Challenge
 
 	// ready closes once initCore finishes (successfully or not); frontend
 	// calls block on it so the window shows instantly while the DB opens.
@@ -60,6 +74,13 @@ type App struct {
 	recoverSeen   map[int64]bool
 	recoverMu     sync.Mutex
 	recoverNotify chan struct{}
+
+	// activePost 前端每次在列表里选中帖子都会调 PromotePostRecover，这里
+	// 顺手记下"用户正在看的那条"。人机验证通过后只重下它——以前是不管
+	// 用户在看什么，把库里所有历史失败的帖子一起翻出来重算（实测一次
+	// 14 帖 × 上百张图），几百个请求同时冲出去，代理和站点一起被打爆。
+	activeMu   sync.Mutex
+	activePost int64
 
 	// extB is the loopback HTTP bridge used by the browser rule-recorder
 	// extension (test/save host rules without leaving the page).
@@ -156,7 +177,7 @@ func (a *App) initCore() {
 
 	if s.HostsDir != "" {
 		if err := a.Hosts.SetHostsDir(s.HostsDir); err != nil {
-			a.Hub.Log("WARN", "规则目录不可用，回退默认目录："+err.Error())
+			a.Hub.Log("WARN", l10n.Tr("规则目录不可用，回退默认目录：", "rules folder unavailable, falling back to the default folder: ")+err.Error())
 		}
 	}
 
@@ -205,7 +226,8 @@ func (a *App) initCore() {
 	a.Pipe.OnPostStatus = func(postRowID int64, status string) {
 		a.Hub.MarkPostDirty(postRowID)
 		// 下载中改过名的帖子：状态一离开 downloading 就把文件夹归位到新名
-		if status != "downloading" && status != "" {
+		// （排队中不算开工，别在这时候搬目录）
+		if status != "downloading" && status != "queued" && status != "" {
 			if p, err := a.Store.GetPost(postRowID); err == nil && p != nil {
 				a.Pipe.SyncFolderToTitle(p)
 			}
@@ -230,7 +252,7 @@ func (a *App) initCore() {
 		// 以前这里“未登录就静默什么都不做”，用户以为开关生效了其实没有；
 		// 而且每次重新跑一个已完成的帖子都会再感谢一遍。两件事都修掉。
 		if !a.Forum.LoggedIn() {
-			a.Store.AddLog("WARN", "自动感谢已开启但当前未登录，已跳过 post #"+fmt.Sprint(forumPostID))
+			a.Store.AddLog("WARN", l10n.Tr("自动感谢已开启但当前未登录，已跳过 post #", "auto-thank is on but not logged in; skipped post #")+fmt.Sprint(forumPostID))
 			return
 		}
 		if a.alreadyThanked(forumPostID) {
@@ -238,11 +260,11 @@ func (a *App) initCore() {
 		}
 		go func() {
 			if err := a.Forum.Thank(forumPostID); err != nil {
-				a.Store.AddLog("WARN", "自动感谢失败："+err.Error())
+				a.Store.AddLog("WARN", l10n.Tr("自动感谢失败：", "auto-thank failed: ")+err.Error())
 				return
 			}
 			a.markThanked(forumPostID)
-			a.Store.AddLog("INFO", "已自动感谢 post #"+fmt.Sprint(forumPostID))
+			a.Store.AddLog("INFO", l10n.Tr("已自动感谢 post #", "auto-thanked post #")+fmt.Sprint(forumPostID))
 		}()
 	}
 	a.Pipe.OnImageProgress = func(imgID, done, total int64) {
@@ -269,7 +291,7 @@ func (a *App) initCore() {
 	// 一个几 KB 的 PNG 冒充原图），退回 pending 以便重新下载。
 	go func() {
 		if n, err := a.Pipe.RepairPlaceholders(); err == nil && n > 0 {
-			a.Hub.Log("WARN", fmt.Sprintf("启动自检：重置 %d 张防盗链占位图", n))
+			a.Hub.Log("WARN", fmt.Sprintf(l10n.Tr("启动自检：重置 %d 张防盗链占位图", "startup self-check: reset %d hotlink placeholder image(s)"), n))
 		}
 	}()
 
@@ -286,20 +308,20 @@ func (a *App) initCore() {
 				return
 			}
 			if err := a.Forum.ImportCookies(cookies); err != nil {
-				a.Store.AddLog("INFO", "恢复论坛登录失败："+err.Error()+"（可重新网页登录）")
+				a.Store.AddLog("INFO", l10n.Tr("恢复论坛登录失败：", "failed to restore the forum login: ")+err.Error()+l10n.Tr("（可重新网页登录）", " (you can log in again via the web login)"))
 				a.Store.SetKV("authcookies", "")
 				a.emitLoginChanged()
 				return
 			}
-			a.Store.AddLog("INFO", "已恢复论坛登录（"+a.Forum.CurrentUser()+"）")
+			a.Store.AddLog("INFO", l10n.Tr("已恢复论坛登录（", "forum login restored (")+a.Forum.CurrentUser()+l10n.Tr("）", ")"))
 			a.emitLoginChanged()
 		}()
 	} else if s.AutoLogin && s.Username != "" {
 		go func() {
 			if err := a.Forum.Login(s.Username, s.Password); err != nil {
-				a.Store.AddLog("WARN", "自动登录失败："+err.Error())
+				a.Store.AddLog("WARN", l10n.Tr("自动登录失败：", "auto login failed: ")+err.Error())
 			} else {
-				a.Store.AddLog("INFO", "自动登录成功（"+s.Username+"）")
+				a.Store.AddLog("INFO", l10n.Tr("自动登录成功（", "auto login succeeded (")+s.Username+l10n.Tr("）", ")"))
 				a.persistAuthCookies()
 			}
 			a.emitLoginChanged()
@@ -354,7 +376,7 @@ func (a *App) pinRenamedDirs() {
 		}
 	}
 	if n > 0 {
-		a.Store.AddLog("INFO", fmt.Sprintf("启动自检：%d 个条目的文件夹名已固定跟随标题", n))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("启动自检：%d 个条目的文件夹名已固定跟随标题", "startup self-check: pinned %d item folder name(s) to follow the title"), n))
 	}
 }
 
@@ -375,7 +397,7 @@ func (a *App) reconcileStaleDirs() {
 		}
 	}
 	if n > 0 {
-		a.Store.AddLog("INFO", fmt.Sprintf("启动自检：%d 条记录的下载目录已纠正到实际位置", n))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("启动自检：%d 条记录的下载目录已纠正到实际位置", "startup self-check: corrected %d record(s) download folder to the actual location"), n))
 	}
 }
 
@@ -402,7 +424,7 @@ func (a *App) rebaseImagePaths() {
 		n += a.Store.RebaseImagePaths(p.ID, p.Dir)
 	}
 	if n > 0 {
-		a.Store.AddLog("INFO", fmt.Sprintf("启动自检：%d 张已完成图片的路径已重定位到当前下载目录", n))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("启动自检：%d 张已完成图片的路径已重定位到当前下载目录", "startup self-check: re-pointed %d finished image path(s) to the current download folder"), n))
 	}
 }
 
@@ -456,10 +478,20 @@ func (a *App) startup(ctx context.Context) {
 	// 论坛下载按钮（vr: 协议）：管道先接上（启动瞬间的点击不丢），
 	// 注册协议与启动参数等核心就绪后再处理
 	a.startVRLink()
+	// 窗口是 StartHidden 创建的（为的是先把尺寸摆好再显示）。万一初始化卡住，
+	// 6 秒后无条件显示出来，别让用户对着"没反应"发呆。WindowShow 可重复调用。
+	go func() {
+		time.Sleep(6 * time.Second)
+		if a.ctx != nil {
+			wruntime.WindowShow(a.ctx)
+		}
+	}()
 	// 恢复上次的主窗口位置与尺寸（设置加载完成后套用；0 = 保持默认）
 	go func() {
 		<-a.ready
 		if a.initErr != nil {
+			a.winReady.Store(true)
+			wruntime.WindowShow(a.ctx) // 初始化失败也要把窗口显示出来，否则像"打不开"
 			return
 		}
 		s := a.Settings.Get()
@@ -472,7 +504,16 @@ func (a *App) startup(ctx context.Context) {
 			} else {
 				wruntime.WindowCenter(a.ctx)
 			}
+			if s.WinMax {
+				wruntime.WindowMaximise(a.ctx)
+			}
+			a.logf("INFO", l10n.Tr("恢复窗口尺寸 %dx%d @%d,%d（最大化=%v）", "restored window bounds %dx%d @%d,%d (maximised=%v)"),
+				s.WinW, s.WinH, s.WinX, s.WinY, s.WinMax)
 		}
+		// 从这里开始才允许写回窗口尺寸（之前写会把恢复前的默认值存进去）
+		a.winReady.Store(true)
+		// 尺寸/位置摆好之后再显示窗口：不然会先闪一个默认大小的小窗再跳大
+		wruntime.WindowShow(a.ctx)
 	}()
 	// 浏览器扩展桥接：等核心初始化完（Hosts/Store 可用）再按设置起监听
 	go func() {
@@ -482,12 +523,20 @@ func (a *App) startup(ctx context.Context) {
 		}
 		s := a.Settings.Get()
 		if !s.ExtBridgeEnabled {
-			a.Store.AddLog("INFO", "浏览器扩展桥接已关闭（设置 → 扩展）")
+			a.Store.AddLog("INFO", l10n.Tr("浏览器扩展桥接已关闭（设置 → 扩展）", "browser extension bridge is disabled (Settings → Extension)"))
 			return
 		}
 		a.extMu.Lock()
 		a.extB = startExtBridge(a, a.dataDir, s.ExtBridgePort)
 		a.extMu.Unlock()
+	}()
+	// 存量主题的首图补抓（未选楼层时列表预览用）：核心就绪后后台慢慢跑，
+	// 抓到一条就发 threads:dirty 让前端刷新主题行
+	go func() {
+		<-a.ready
+		if a.initErr == nil {
+			a.threadThumbWorker()
+		}
 	}()
 }
 
@@ -560,14 +609,34 @@ func (a *App) saveWindowBounds(ctx context.Context) {
 	if a.Settings == nil || ctx == nil {
 		return
 	}
+	if !a.winReady.Load() {
+		return // 还在启动阶段，窗口尺寸还是默认值，别把它存进去
+	}
+	s := a.Settings.Get()
+	// 最大化时读到的是屏幕尺寸，用它会覆盖掉"还原后"的大小（下次启动就不是
+	// 用户上次调的那个尺寸了），所以只记"曾经最大化"这个开关。
+	if wruntime.WindowIsMaximised(ctx) {
+		if !s.WinMax {
+			s.WinMax = true
+			_ = a.Settings.Set(s)
+			a.logf("INFO", l10n.Tr("窗口已最大化（尺寸记忆保持 %dx%d）", "window maximised (keeping the restored size %dx%d)"), s.WinW, s.WinH)
+		}
+		return
+	}
 	x, y := wruntime.WindowGetPosition(ctx)
 	w, h := wruntime.WindowGetSize(ctx)
-	s := a.Settings.Get()
-	if s.WinX == x && s.WinY == y && s.WinW == w && s.WinH == h {
+	if w < 980 || h < 620 {
+		// 比最小尺寸还小多半是读到了异常值，别把好记录冲掉
+		return
+	}
+	if s.WinX == x && s.WinY == y && s.WinW == w && s.WinH == h && !s.WinMax {
 		return
 	}
 	s.WinX, s.WinY, s.WinW, s.WinH = x, y, w, h
-	_ = a.Settings.Set(s)
+	s.WinMax = false
+	if err := a.Settings.Set(s); err == nil {
+		a.logf("INFO", l10n.Tr("窗口尺寸已记住：%dx%d @%d,%d", "window bounds saved: %dx%d @%d,%d"), w, h, x, y)
+	}
 }
 
 // SaveWindowSize persists the current main-window bounds. The frontend calls
@@ -647,12 +716,12 @@ func (a *App) AddLinks(text string) (ImportResult, error) {
 			seenThread[threadID] = true
 			ref, err := a.forumFetch(threadID, 0)
 			if err != nil {
-				a.Store.AddLog("ERROR", "扫描 thread "+fmt.Sprint(threadID)+" 失败："+err.Error())
+				a.Store.AddLog("ERROR", l10n.Tr("扫描 thread ", "failed to scan thread ")+fmt.Sprint(threadID)+l10n.Tr(" 失败：", ": ")+err.Error())
 				set("fail", err.Error())
 				continue
 			}
 			if ref.Error != "" {
-				a.Store.AddLog("ERROR", "vr.php 错误："+ref.Error)
+				a.Store.AddLog("ERROR", l10n.Tr("vr.php 错误：", "vr.php error: ")+ref.Error)
 				set("fail", ref.Error)
 				continue
 			}
@@ -753,11 +822,11 @@ func (a *App) forumFetch(threadID, postID int64) (*forum.ThreadRef, error) {
 	}
 	fb, ferr := a.Forum.FetchThreadWeb(threadID, postID)
 	if ferr == nil && len(fb.Posts) > 0 && len(fb.Posts[0].Images) > 0 {
-		a.Store.AddLog("INFO", fmt.Sprintf("vr.php 无法解析（%v），已改用论坛网页版（登录会话）解析成功", apiErr))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("vr.php 无法解析（%v），已改用论坛网页版（登录会话）解析成功", "vr.php could not parse (%v); parsed successfully via the forum web version (login session) instead"), apiErr))
 		return fb, nil
 	}
 	if ferr != nil {
-		a.Store.AddLog("WARN", fmt.Sprintf("网页版解析降级失败：%v", ferr))
+		a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("网页版解析降级失败：%v", "web-version fallback parsing failed: %v"), ferr))
 	}
 	if err != nil {
 		return nil, err
@@ -770,15 +839,15 @@ func (a *App) forumFetch(threadID, postID int64) (*forum.ThreadRef, error) {
 func (a *App) addSinglePost(postID int64, srcURL string) string {
 	ref, err := a.forumFetch(0, postID)
 	if err != nil {
-		a.Store.AddLog("ERROR", "扫描 post "+fmt.Sprint(postID)+" 失败："+err.Error())
+		a.Store.AddLog("ERROR", l10n.Tr("扫描 post ", "failed to scan post ")+fmt.Sprint(postID)+l10n.Tr(" 失败：", ": ")+err.Error())
 		return "fail"
 	}
 	if ref.Error != "" {
-		a.Store.AddLog("ERROR", "vr.php 错误："+ref.Error)
+		a.Store.AddLog("ERROR", l10n.Tr("vr.php 错误：", "vr.php error: ")+ref.Error)
 		return "fail"
 	}
 	if len(ref.Posts) == 0 {
-		a.Store.AddLog("WARN", fmt.Sprintf("post #%d 没有可下载的图片", postID))
+		a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("post #%d 没有可下载的图片", "post #%d has no downloadable images"), postID))
 		return "fail"
 	}
 	n, dup := 0, false
@@ -812,17 +881,17 @@ func (a *App) addSinglePost(postID int64, srcURL string) string {
 func (a *App) addThread(threadID int64, srcURL string) (string, error) {
 	ref, err := a.forumFetch(threadID, 0)
 	if err != nil {
-		a.Store.AddLog("ERROR", "扫描 thread "+fmt.Sprint(threadID)+" 失败："+err.Error())
+		a.Store.AddLog("ERROR", l10n.Tr("扫描 thread ", "failed to scan thread ")+fmt.Sprint(threadID)+l10n.Tr(" 失败：", ": ")+err.Error())
 		return "fail", err
 	}
 	if ref.Error != "" {
-		a.Store.AddLog("ERROR", "vr.php 错误："+ref.Error)
+		a.Store.AddLog("ERROR", l10n.Tr("vr.php 错误：", "vr.php error: ")+ref.Error)
 		return "fail", fmt.Errorf(tr("vr.php 错误：%s", "vr.php error: %s"), ref.Error)
 	}
 	if len(ref.Posts) == 1 {
 		p := ref.Posts[0]
 		if len(p.Images) == 0 {
-			a.Store.AddLog("WARN", fmt.Sprintf("thread #%d 唯一楼层没有可下载的图片", threadID))
+			a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("thread #%d 唯一楼层没有可下载的图片", "thread #%d: its only post has no downloadable images"), threadID))
 			return "fail", fmt.Errorf(tr("thread #%d 唯一楼层没有图片", "thread #%d: its only post has no images"), threadID)
 		}
 		id, dup, err := a.insertPost(ref, p, srcURL, false)
@@ -833,7 +902,7 @@ func (a *App) addThread(threadID int64, srcURL string) (string, error) {
 			return "dup", nil
 		}
 		if id > 0 {
-			a.Store.AddLog("INFO", fmt.Sprintf("主题 #%d 只有单楼层，已直接加入帖子 — %s", threadID, ref.Title))
+			a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("主题 #%d 只有单楼层，已直接加入帖子 — %s", "theme #%d has a single post; added directly as a post — %s"), threadID, ref.Title))
 			return "ok", nil
 		}
 		return "fail", fmt.Errorf("%s", tr("保存 post 失败", "failed to save the post"))
@@ -858,23 +927,67 @@ func (a *App) addThreadRef(threadID int64, srcURL string, ref *forum.ThreadRef) 
 	for _, p := range ref.Posts {
 		imgCount += len(p.Images)
 	}
+	// 楼层总数按主题真实楼层算（含无图楼层）：这个数字是给列表和楼层
+	// 选择器显示"共 N 层"用的，只算有图楼层会让长主题少几十上百层。
+	totalFloors := len(ref.Posts)
+	if len(ref.Floors) > totalFloors {
+		totalFloors = len(ref.Floors)
+	}
 	t := &store.Thread{
 		ForumThreadID: threadID,
 		Title:         ref.Title,
 		URL:           fmt.Sprintf("https://%s/threads/%d", a.Settings.Get().ForumDomain, threadID),
 		Forum:         ref.Forum,
-		PostCount:     len(ref.Posts),
+		PostCount:     totalFloors,
 		ImgCount:      imgCount,
 		CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
 		LastScannedAt: time.Now().Unix(),
+		ThumbURL:      threadThumbFromRef(ref),
 	}
 	if err := a.Store.UpsertThread(t); err != nil {
-		a.Store.AddLog("ERROR", "保存主题失败："+err.Error())
+		a.Store.AddLog("ERROR", l10n.Tr("保存主题失败：", "failed to save the theme: ")+err.Error())
 		return false, err
 	}
-	a.Store.AddLog("INFO", fmt.Sprintf("主题 #%d 已加入 Download — %s（%d 楼层 · %d 图，点击进入选择楼层）", threadID, ref.Title, len(ref.Posts), imgCount))
-	a.Hub.Log("INFO", fmt.Sprintf("主题 #%d 已加入 Download — %d 楼层 · %d 图", threadID, len(ref.Posts), imgCount))
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("主题 #%d 已加入 Download — %s（%d 楼层 · %d 图，点击进入选择楼层）", "theme #%d added to Download — %s (%d post(s) · %d image(s); click to pick posts)"), threadID, ref.Title, totalFloors, imgCount))
+	a.Hub.Log("INFO", fmt.Sprintf(l10n.Tr("主题 #%d 已加入 Download — %d 楼层 · %d 图", "theme #%d added to Download — %d post(s) · %d image(s)"), threadID, totalFloors, imgCount))
 	return false, nil
+}
+
+// threadThumbFromRef 从已抓到的 ThreadRef 里取第一个图片 URL（优先缩略图），
+// 作为主题行的预览首图——添加主题时本来就要抓整主题，这里顺带拿，零额外请求。
+func threadThumbFromRef(ref *forum.ThreadRef) string {
+	for _, p := range ref.Posts {
+		for _, im := range p.Images {
+			if im.ThumbURL != "" {
+				return im.ThumbURL
+			}
+			if im.PageURL != "" {
+				return im.PageURL
+			}
+		}
+	}
+	return ""
+}
+
+// threadThumbWorker 后台给还没有首图的主题行补抓预览图（存量老数据、或添加
+// 时通道没解析出图片的）。每条只试一次，失败（无图/网络错）留空等下次启动
+// 再试，避免反复发请求。限速由 forum.Client 统一控制。
+func (a *App) threadThumbWorker() {
+	todos, err := a.Store.ThreadsWithoutThumb()
+	if err != nil {
+		return
+	}
+	for _, t := range todos {
+		if a.ctx == nil || t.ForumThreadID == 0 {
+			return
+		}
+		url := a.Forum.FetchThreadThumb(t.ForumThreadID)
+		if url == "" {
+			continue
+		}
+		a.Store.SetThreadThumb(t.ID, url)
+		wruntime.EventsEmit(a.ctx, "threads:dirty", t.ID)
+	}
 }
 
 // insertPost writes one forum post as a Download row plus its images.
@@ -922,7 +1035,7 @@ func (a *App) insertPost(ref *forum.ThreadRef, p forum.PostRef, srcURL string, u
 	}
 	rowID, err := a.Store.AddPost(row)
 	if err != nil {
-		a.Store.AddLog("ERROR", "保存 post 失败："+err.Error())
+		a.Store.AddLog("ERROR", l10n.Tr("保存 post 失败：", "failed to save the post: ")+err.Error())
 		return 0, false, err
 	}
 	if rowID == 0 {
@@ -939,7 +1052,7 @@ func (a *App) insertPost(ref *forum.ThreadRef, p forum.PostRef, srcURL string, u
 			State:     "pending",
 		})
 		if err != nil {
-			a.Store.AddLog("ERROR", "保存图片失败："+err.Error())
+			a.Store.AddLog("ERROR", l10n.Tr("保存图片失败：", "failed to save the image: ")+err.Error())
 		}
 	}
 	a.autoRecover(rowID)
@@ -965,6 +1078,9 @@ func (a *App) PrioritizeRecover(ids []int64) {
 
 // PromotePostRecover bumps a post the user is currently viewing to mid priority.
 func (a *App) PromotePostRecover(rowID int64) {
+	a.activeMu.Lock()
+	a.activePost = rowID
+	a.activeMu.Unlock()
 	a.recoverEnqueue(rowID, 1)
 }
 
@@ -1025,6 +1141,18 @@ func (a *App) recoverWorker() {
 }
 
 func (a *App) doRecover(rowID int64) {
+	// 磁盘上一个图片都没有就没有可恢复的东西：直接收工。
+	// 以前这里无条件调 ResolvePost，会把这个帖子全部图片页请求一遍（只为
+	// 了拿到原图文件名去和磁盘比对）。实测打开程序时列表自动选中最新条目
+	// 就会触发一次 147 个图片页的请求，撞上 vipr.im 的人机验证，表现就是
+	// "一打开程序就弹验证窗口"。恢复只在真有文件时才需要网络。
+	p, err := a.Store.GetPost(rowID)
+	if err != nil || p == nil || !a.Pipe.PostHasLocalImages(p) {
+		a.recoverMu.Lock()
+		delete(a.recoverSeen, rowID)
+		a.recoverMu.Unlock()
+		return
+	}
 	a.Pipe.ResolvePost(rowID) // record direct URLs + names into the DB
 	n, _, err := a.Pipe.RecoverFromDisk(rowID)
 	if err != nil || n == 0 {
@@ -1033,7 +1161,7 @@ func (a *App) doRecover(rowID int64) {
 		a.recoverMu.Unlock()
 		return
 	}
-	a.logf("INFO", "post #%d 已从磁盘识别 %d 个已有文件", rowID, n)
+	a.logf("INFO", l10n.Tr("post #%d 已从磁盘识别 %d 个已有文件", "post #%d: recognized %d existing file(s) on disk"), rowID, n)
 	imgs, err := a.Store.ListImages(rowID)
 	if err != nil || len(imgs) == 0 {
 		return
@@ -1082,6 +1210,125 @@ var thumbClient = &http.Client{
 	},
 }
 
+// thumbKeyLocks 同一个缩略图 URL 只允许一个远端请求：楼层选择器的视窗
+// 预热和浏览器自己的 <img>/background-image 请求经常同时要同一张图。
+var thumbKeyLocks sync.Map
+
+// thumbWarming 正在预热的缩略图 URL（同一张图不重复预热）
+var thumbWarming sync.Map
+
+func thumbLockOf(key string) *sync.Mutex {
+	v, _ := thumbKeyLocks.LoadOrStore(key, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func thumbCacheKey(u string) string {
+	sum := sha1.Sum([]byte(u))
+	return hex.EncodeToString(sum[:])
+}
+
+// fetchThumbOnce 取一张缩略图的字节：本地缓存命中直接返回，未命中才去
+// 图床抓一次并存库。同一 URL 的并发请求会被串行化，第二个请求等锁时
+// 第一个通常已经把图存好了，直接命中缓存。
+func (a *App) fetchThumbOnce(u string) ([]byte, error) {
+	key := thumbCacheKey(u)
+	if data, err := a.Store.GetThumb("thumb", key); err == nil && len(data) > 0 {
+		return data, nil
+	}
+	lk := thumbLockOf(key)
+	lk.Lock()
+	defer lk.Unlock()
+	if data, err := a.Store.GetThumb("thumb", key); err == nil && len(data) > 0 {
+		return data, nil
+	}
+	thumbSem <- struct{}{}
+	defer func() { <-thumbSem }()
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+	req.Header.Set("Referer", a.Hosts.DownloadReferer(u))
+	resp, err := thumbClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("upstream %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || len(data) == 0 {
+		return nil, fmt.Errorf("read failed")
+	}
+	a.Store.PutThumb("thumb", key, data)
+	return data, nil
+}
+
+// WarmFloorThumbs 给楼层选择器当前视窗里的楼层预热缩略图：浏览器对同一个
+// 源只有几条并发连接，20~30 行缩略图会一条条排队；这里先在 Go 侧用更高
+// 并发抓进本地缓存，前端那些 background-image 请求就全变成内存命中，
+// 一屏缩略图几乎同时出现。只处理传进来的这几层，不多抓。
+func (a *App) WarmFloorThumbs(threadRowID int64, postIDs []int64) {
+	if a.waitReady() != nil || len(postIDs) == 0 {
+		return
+	}
+	v, ok := a.floorJobs.Load(threadRowID)
+	if !ok {
+		return
+	}
+	j := v.(*floorTextJob)
+	want := map[int64]bool{}
+	for _, id := range postIDs {
+		want[id] = true
+	}
+	var urls []string
+	seen := map[string]bool{}
+	j.mu.Lock()
+	for i := range j.floors {
+		if !want[j.floors[i].ID] {
+			continue
+		}
+		for _, im := range j.floors[i].Images {
+			u := im.Thumb
+			if u == "" {
+				u = im.Main
+			}
+			if u == "" || seen[u] {
+				continue
+			}
+			seen[u] = true
+			urls = append(urls, u)
+			break
+		}
+	}
+	j.mu.Unlock()
+	if len(urls) == 0 {
+		return
+	}
+	go func() {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, u := range urls {
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				continue
+			}
+			if _, busy := thumbWarming.LoadOrStore(u, true); busy {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(u string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				defer thumbWarming.Delete(u)
+				_, _ = a.fetchThumbOnce(u)
+			}(u)
+		}
+		wg.Wait()
+	}()
+}
+
 // serveImage is the AssetServer fallback handler. /thumbs/{imgID} serves a
 // thumbnail through the persistent bbolt cache (fetched from the image host
 // once, then served locally forever); /local/{imgID} streams an
@@ -1127,41 +1374,19 @@ func (a *App) serveThumb(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	sum := sha1.Sum([]byte(img.ThumbURL))
 	key := hex.EncodeToString(sum[:])
-	if data, err := a.Store.GetThumb("thumb", key); err == nil && len(data) > 0 {
-		a.writeThumb(w, data)
-		return
-	}
 	// 旧版缓存按 image 行 id 存——命中就顺手迁移到 URL 键，平滑升级
 	if data, err := a.Store.GetThumb("thumb", strconv.FormatInt(id, 10)); err == nil && len(data) > 0 {
-		a.Store.PutThumb("thumb", key, data)
+		if _, e2 := a.Store.GetThumb("thumb", key); e2 != nil {
+			a.Store.PutThumb("thumb", key, data)
+		}
 		a.writeThumb(w, data)
 		return
 	}
-	thumbSem <- struct{}{}
-	defer func() { <-thumbSem }()
-	req, err := http.NewRequest("GET", img.ThumbURL, nil)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-	req.Header.Set("Referer", a.Hosts.DownloadReferer(img.ThumbURL))
-	resp, err := thumbClient.Do(req)
-	if err != nil {
+	data, err := a.fetchThumbOnce(img.ThumbURL)
+	if err != nil || len(data) == 0 {
 		http.Error(w, "fetch failed", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		http.Error(w, fmt.Sprintf("upstream %d", resp.StatusCode), http.StatusBadGateway)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil || len(data) == 0 {
-		http.Error(w, "read failed", http.StatusBadGateway)
-		return
-	}
-	a.Store.PutThumb("thumb", key, data)
 	a.writeThumb(w, data)
 }
 
@@ -1180,31 +1405,11 @@ func (a *App) serveFloorThumb(w http.ResponseWriter, r *http.Request) {
 		a.writeThumb(w, data)
 		return
 	}
-	thumbSem <- struct{}{}
-	defer func() { <-thumbSem }()
-	req, err := http.NewRequest("GET", u, nil)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-	req.Header.Set("Referer", a.Hosts.DownloadReferer(u))
-	resp, err := thumbClient.Do(req)
-	if err != nil {
+	data, err := a.fetchThumbOnce(u)
+	if err != nil || len(data) == 0 {
 		http.Error(w, "fetch failed", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		http.Error(w, fmt.Sprintf("upstream %d", resp.StatusCode), http.StatusBadGateway)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil || len(data) == 0 {
-		http.Error(w, "read failed", http.StatusBadGateway)
-		return
-	}
-	a.Store.PutThumb("thumb", key, data)
 	a.writeThumb(w, data)
 }
 
@@ -1262,6 +1467,12 @@ type floorTextJob struct {
 	// 但前端只看得到前 visibleCap 条，"加载更多"只是把上限 +300。
 	visibleCap int
 	emitted    int
+	// 视窗按需抓取（见 RequestFloorTexts）：前端滚到哪就把哪几层排进 textQ，
+	// 直接抓这几层所在的那一页，不必等顺序爬页爬过来。textReq 记录已经排过
+	// 队的楼层，避免来回滚动时反复排队；textQW 表示队列 worker 正在跑。
+	textReq map[int64]bool
+	textQ   []int64
+	textQW  bool
 }
 
 func (a *App) floorJobFor(rowID, threadID int64) *floorTextJob {
@@ -1279,7 +1490,7 @@ func (a *App) floorJobFor(rowID, threadID int64) *floorTextJob {
 	// 持久化缓存：上次抓过的楼层直接可用（重启/离线也能打开楼层列表）
 	rows, meta, err := a.Store.LoadFloorCache(rowID)
 	if err != nil {
-		a.Store.AddLog("WARN", fmt.Sprintf("读取楼层缓存失败（主题行 #%d）：%v", rowID, err))
+		a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("读取楼层缓存失败（主题行 #%d）：%v", "failed to read the post cache (theme row #%d): %v"), rowID, err))
 	}
 	if err == nil {
 		for _, r := range rows {
@@ -1306,12 +1517,21 @@ func (a *App) floorJobFor(rowID, threadID int64) *floorTextJob {
 // （图册名），没有则回退 XML title。
 func (a *App) floorSummaryLocked(j *floorTextJob) []map[string]any {
 	out := []map[string]any{}
+	// 已经加入 Download 的楼层：列表里给它们打对勾，否则看不出哪些楼层
+	// 之前已经选过了（只有勾选框无法表达"上次已经收过"）
+	added := a.Store.ThreadPostIDs(j.threadID)
+	// 手动换过的缩略图选择（楼层 images 下标），没有就按首图
+	picks := a.Store.LoadFloorPicks(j.rowID)
 	for i, f := range j.floors {
 		no := f.FloorNo
 		if no == 0 {
 			no = i + 1
 		}
 		thumb := ""
+		// 用户随机换过的那张优先；缓存重抓后下标越界/该图没 thumb 时退回首图
+		if idx, ok := picks[f.ID]; ok && idx >= 0 && idx < len(f.Images) && f.Images[idx].Thumb != "" {
+			thumb = f.Images[idx].Thumb
+		}
 		hostCount := map[string]int{}
 		var order []string
 		for _, im := range f.Images {
@@ -1329,7 +1549,10 @@ func (a *App) floorSummaryLocked(j *floorTextJob) []map[string]any {
 			hostCount[h]++
 		}
 		name := f.Text
-		if name == "" {
+		if name == "" && len(f.Images) > 0 {
+			// XML 骨架只有主题标题的变体（"Re xxx"），拿它给每个楼层当名字
+			// 只会显示成一串同名行；无图楼层干脆留空，前端显示"（无图楼层）"，
+			// 等 HTML 逐页抓到的正文名字再补上
 			name = f.SourceTitle
 		}
 		var parts []string
@@ -1340,13 +1563,148 @@ func (a *App) floorSummaryLocked(j *floorTextJob) []map[string]any {
 			"postId": f.ID,
 			"no":     no,
 			"name":   name,
-			"imgs":   len(f.Images),
-			"hosts":  strings.Join(parts, ", "),
-			"thumb":  thumb,
-			"url":    a.Forum.PostURL(j.threadID, f.ID),
+			// named=false 表示这个名字还只是 XML 骨架的占位（主题标题变体），
+			// 前端据此只给滚进视窗的楼层去要真正的正文名
+			"named": f.Text != "",
+			"imgs":  len(f.Images),
+			"hosts": strings.Join(parts, ", "),
+			"thumb": thumb,
+			"added": added[f.ID],
+			"url":   a.Forum.PostURL(j.threadID, f.ID),
 		})
 	}
 	return out
+}
+
+// previewURLOf 列表预览格的取图地址，优先级与前端 pvFirstUrl 一致：
+// 已下载的直读本地文件 → 图床直链 → 本地缩略图缓存端点。
+func previewURLOf(im store.Image) string {
+	if im.State == "done" && im.FilePath != "" {
+		return "/local/" + strconv.FormatInt(im.ID, 10)
+	}
+	if im.DirectURL != "" {
+		return im.DirectURL
+	}
+	if im.ThumbURL != "" {
+		return "/thumbs/" + strconv.FormatInt(im.ID, 10)
+	}
+	return ""
+}
+
+// pickDifferent 在 n 个候选里随机挑一个"不等于 cur"的下标；候选只有一个时
+// 只能返回它自己（见下）。cur<0 表示没有当前选择。
+func pickDifferent(n int, cur int) int {
+	if n <= 0 {
+		return -1
+	}
+	if n == 1 {
+		return 0
+	}
+	for i := 0; i < 8; i++ {
+		k := rand.IntN(n)
+		if k != cur {
+			return k
+		}
+	}
+	return (cur + 1) % n
+}
+
+// RandomPostPreview 给列表预览列随机换一张图：只在该条目自己的图片里挑，
+// 尽量避开当前那张，选中结果落库（post.pv_img_id），重开程序保持。
+// 返回每个条目换成的地址，前端直接替换 <img> 的 src。
+func (a *App) RandomPostPreview(ids []int64) ([]map[string]any, error) {
+	if err := a.waitReady(); err != nil {
+		return nil, err
+	}
+	out := []map[string]any{}
+	for _, id := range ids {
+		imgs, err := a.Store.ListImages(id)
+		if err != nil || len(imgs) == 0 {
+			continue
+		}
+		cur := -1
+		curID := int64(0)
+		if p, err := a.Store.GetPost(id); err == nil && p != nil {
+			curID = p.PvImgID
+		}
+		// 候选 = 真能显示出图的那些（本地文件/直链/缩略图端点至少有一个）
+		var cand []int
+		for i, im := range imgs {
+			if previewURLOf(im) == "" {
+				continue
+			}
+			cand = append(cand, i)
+			if curID != 0 && im.ID == curID {
+				cur = len(cand) - 1
+			}
+		}
+		if len(cand) == 0 {
+			continue
+		}
+		im := imgs[cand[pickDifferent(len(cand), cur)]]
+		if err := a.Store.SetPostPreviewImage(id, im.ID); err != nil {
+			continue
+		}
+		if url := previewURLOf(im); url != "" {
+			out = append(out, map[string]any{"postId": id, "imageId": im.ID, "url": url})
+		}
+	}
+	return out, nil
+}
+
+// RandomFloorThumb 给楼层选择器里的楼层随机换一张缩略图：只在该楼层自己的
+// 图片里挑，结果落库（floor_pick），下次打开楼层列表还是这张。postIDs 由
+// 前端传入（右键的那层 + 当前勾选的楼层）。
+func (a *App) RandomFloorThumb(rowID int64, postIDs []int64) ([]map[string]any, error) {
+	if err := a.waitReady(); err != nil {
+		return nil, err
+	}
+	v, ok := a.floorJobs.Load(rowID)
+	if !ok {
+		return nil, fmt.Errorf("楼层列表还没加载完成")
+	}
+	j := v.(*floorTextJob)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	picks := a.Store.LoadFloorPicks(rowID)
+	out := []map[string]any{}
+	for _, pid := range postIDs {
+		var f *forum.Floor
+		for i := range j.floors {
+			if j.floors[i].ID == pid {
+				f = &j.floors[i]
+				break
+			}
+		}
+		if f == nil {
+			continue
+		}
+		// 候选 = 有缩略图的图片；当前选择（没换过就是首图）也一并避开
+		var cand []int
+		for i, im := range f.Images {
+			if im.Thumb != "" {
+				cand = append(cand, i)
+			}
+		}
+		if len(cand) == 0 {
+			continue
+		}
+		cur := cand[0]
+		if idx, ok := picks[pid]; ok && idx >= 0 && idx < len(f.Images) && f.Images[idx].Thumb != "" {
+			for k, i := range cand {
+				if i == idx {
+					cur = k
+					break
+				}
+			}
+		}
+		idx := cand[pickDifferent(len(cand), cur)]
+		if err := a.Store.SetFloorPick(rowID, pid, idx); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{"postId": pid, "idx": idx, "thumb": f.Images[idx].Thumb})
+	}
+	return out, nil
 }
 
 // repairFloorNextURL 修掉老版本把「下一页」链接越拼越长的地址。
@@ -1466,12 +1824,155 @@ func (a *App) FetchMoreFloors(threadRowID int64, all bool) {
 	a.floorTextKick(threadRowID, j)
 }
 
+// RequestFloorTexts 视窗按需抓楼层名：前端滚动时把当前看得见、名字还是
+// 占位值的楼层 postId 发过来，这里直接抓"这几层所在的那一页"HTML，
+// 解析出正文名（图册名）后增量下发。长主题（上千层）以前只能等顺序爬页
+// 一层层爬过来，滚到第 800 层要等好几分钟；现在滚到哪就先要哪几层。
+func (a *App) RequestFloorTexts(threadRowID int64, postIDs []int64) {
+	if a.waitReady() != nil || len(postIDs) == 0 {
+		return
+	}
+	var threadID int64
+	if err := a.Store.DB().QueryRow(`SELECT thread_id FROM thread WHERE id=?`, threadRowID).Scan(&threadID); err != nil {
+		return
+	}
+	j := a.floorJobFor(threadRowID, threadID)
+	j.mu.Lock()
+	var add []int64
+	for _, id := range postIDs {
+		if id <= 0 || j.texts[id] != "" {
+			continue
+		}
+		if j.textReq == nil {
+			j.textReq = map[int64]bool{}
+		}
+		if j.textReq[id] {
+			continue
+		}
+		j.textReq[id] = true
+		add = append(add, id)
+	}
+	if len(add) == 0 {
+		j.mu.Unlock()
+		return
+	}
+	j.textQ = append(j.textQ, add...)
+	kick := !j.textQW
+	j.textQW = true
+	j.mu.Unlock()
+	if kick {
+		go a.floorTextQueue(threadRowID, j)
+	}
+}
+
+// floorTextQueue 处理视窗按需队列：一次只抓一页，抓完这一页能覆盖到的
+// 楼层一起补名（同页 20 层一次搞定），抓不到的留在队列里下次再说。
+func (a *App) floorTextQueue(rowID int64, j *floorTextJob) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	for {
+		j.mu.Lock()
+		if len(j.textQ) == 0 || ctx.Err() != nil {
+			j.textQ = nil
+			j.textQW = false
+			j.mu.Unlock()
+			return
+		}
+		pid := j.textQ[0]
+		j.textQ = j.textQ[1:]
+		threadID := j.threadID
+		if j.texts[pid] != "" {
+			j.mu.Unlock()
+			continue
+		}
+		j.mu.Unlock()
+
+		fresh := a.floorFetchTextsFor(ctx, threadID, pid)
+		if len(fresh) == 0 {
+			// 这次没抓到（限速/超时/页面里没这层）：把这个楼层的"已排队"
+			// 标记撤掉，用户下次滚回来还能再试
+			j.mu.Lock()
+			delete(j.textReq, pid)
+			j.mu.Unlock()
+			continue
+		}
+		j.mu.Lock()
+		rows := make([]store.FloorRow, 0, len(fresh))
+		for id, txt := range fresh {
+			if _, ok := j.texts[id]; ok {
+				continue
+			}
+			j.texts[id] = txt
+			no := 0
+			for i := range j.floors {
+				if j.floors[i].ID == id {
+					j.floors[i].Text = txt
+					no = j.floors[i].FloorNo
+					break
+				}
+			}
+			// 只有知道楼层号的才写回缓存：UpsertFloors 会用 no 覆盖旧值，
+			// 拿 0 去写会把缓存里的楼层号冲掉；ImagesJSON 必须给 "[]"
+			// （空串会被当成"有值"覆盖掉缓存里的图片列表）
+			if no > 0 {
+				rows = append(rows, store.FloorRow{ForumPostID: id, FloorNo: no, Text: txt, ImagesJSON: "[]"})
+			}
+		}
+		// 这一页已经覆盖到的楼层不必再单独去抓
+		var rest []int64
+		for _, id := range j.textQ {
+			if _, ok := fresh[id]; !ok {
+				rest = append(rest, id)
+			}
+		}
+		j.textQ = rest
+		j.mu.Unlock()
+
+		if len(rows) > 0 {
+			// keepName=false：把正文名写回楼层缓存，下次打开弹窗不必重抓；
+			// FloorNo 为 0 的行交给已有缓存（CASE 里不覆盖图片/标题）
+			_ = a.Store.UpsertFloors(rowID, rows, false)
+		}
+		a.floorEmitPending(rowID, j, fresh)
+	}
+}
+
+// floorFetchTextsFor 抓"某楼层所在的那一页"并解析出全页楼层的正文名。
+// 单页失败返回 nil（不重试：用户继续滚动会再次请求）。
+func (a *App) floorFetchTextsFor(ctx context.Context, threadID, postID int64) map[int64]string {
+	pageURL := a.Forum.PostURL(threadID, postID)
+	if i := strings.Index(pageURL, "#"); i >= 0 {
+		pageURL = pageURL[:i]
+	}
+	page, _, err := a.Forum.FetchPage(ctx, pageURL)
+	if err != nil {
+		return nil
+	}
+	out := map[int64]string{}
+	for _, f := range a.Forum.ParseFloorPage(page) {
+		if f.ID > 0 && f.Text != "" {
+			out[f.ID] = f.Text
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (a *App) floorWorker(rowID int64, j *floorTextJob) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	for {
 		// 先把已放行的部分推出去（首屏、点加载更多后补发、收尾的 done 都走这里）
 		a.floorEmitPending(rowID, j, nil)
+
+		// XML 骨架优先，而且放在 done 判断**之前**：老版本缓存里只存了
+		// 有图楼层（长主题会显示成"卡在 220 层"），靠这一次骨架刷新就能
+		// 补全，不必清缓存或删了重加。
+		if a.floorTryXMLSkeleton(rowID, j) {
+			continue
+		}
 
 		j.mu.Lock()
 		if j.done || ctx.Err() != nil {
@@ -1485,44 +1986,6 @@ func (a *App) floorWorker(rowID int64, j *floorTextJob) {
 			j.running = false
 			j.mu.Unlock()
 			return
-		}
-		if !j.xmlTried {
-			j.xmlTried = true
-			threadID := j.threadID
-			j.mu.Unlock()
-			ref, err := a.Forum.FetchThread(threadID)
-			j.mu.Lock()
-			if err == nil && ref.Error == "" && len(ref.Posts) > 0 {
-				j.xml = ref
-				// XML 通道能拿到板块名：老主题行可能是空板块（HTML 兜底通道加的），
-				// 顺手补上，后续楼层才会落进 <板块>/<主题> 目录
-				a.Store.FillThreadForum(threadID, ref.Forum)
-				// XML 骨架全量替换内存与持久化缓存（保留已抓到的文本名）
-				newFloors := make([]forum.Floor, 0, len(ref.Posts))
-				newRows := make([]store.FloorRow, 0, len(ref.Posts))
-				for _, p := range ref.Posts {
-					fl := forum.Floor{ID: p.ForumPostID, FloorNo: p.FloorNo, SourceTitle: p.Title}
-					if t, ok := j.texts[p.ForumPostID]; ok {
-						fl.Text = t
-					}
-					for _, im := range p.Images {
-						fl.Images = append(fl.Images, forum.FloorImg{Main: im.PageURL, Thumb: im.ThumbURL})
-					}
-					newFloors = append(newFloors, fl)
-					newRows = append(newRows, floorRowOf(fl))
-				}
-				j.floors = newFloors
-				// 骨架顺序可能与 HTML 逐页顺序不同，已下发部分要重发一遍
-				// （前端按 postId 合并，不会出现重复行）
-				j.emitted = 0
-				a.Store.UpsertFloors(rowID, newRows, true)
-				a.Store.SaveFloorMeta(rowID, store.FloorMeta{NextURL: j.nextURL, Done: j.done})
-				j.mu.Unlock()
-				// 循环顶部统一按 visibleCap 分段放行，不会一次灌满前端
-				continue
-			}
-			j.mu.Unlock()
-			continue // XML 失败：走 HTML 分页通道（骨架+文本逐页来）
 		}
 		pageURL := j.nextURL
 		if pageURL == "" {
@@ -1540,7 +2003,7 @@ func (a *App) floorWorker(rowID int64, j *floorTextJob) {
 			j.running = false
 			fetched := j.fetched
 			j.mu.Unlock()
-			a.Store.AddLog("WARN", fmt.Sprintf("楼层抓取中断（主题行 #%d，已抓 %d 页）：%v", rowID, fetched, err))
+			a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("楼层抓取中断（主题行 #%d，已抓 %d 页）：%v", "post fetching interrupted (theme row #%d, %d page(s) fetched): %v"), rowID, fetched, err))
 			wruntime.EventsEmit(a.ctx, "floors:page", map[string]any{"rowID": rowID, "error": err.Error(), "done": false})
 			return
 		}
@@ -1591,6 +2054,68 @@ func (a *App) floorWorker(rowID int64, j *floorTextJob) {
 	}
 }
 
+// floorTryXMLSkeleton 拉一次 vr.php 的全量楼层骨架（每个 job 只试一次：
+// xmlTried 在发请求前就置位，失败时后续循环直接走 HTML 逐页通道）。
+// 返回 true 表示这次确实尝试了，调用方应回到循环顶部把新楼层按 visibleCap
+// 分段放行。
+func (a *App) floorTryXMLSkeleton(rowID int64, j *floorTextJob) bool {
+	j.mu.Lock()
+	if j.xmlTried {
+		j.mu.Unlock()
+		return false
+	}
+	j.xmlTried = true
+	threadID := j.threadID
+	j.mu.Unlock()
+
+	ref, err := a.Forum.FetchThread(threadID)
+	// 骨架用 Floors（含无图楼层）：楼层选择器要列全楼。长主题里一半楼层
+	// 是纯文字回复，只拿 Posts 会让列表停在某个楼层号上，看起来像"卡住"。
+	// ref.Posts 仍然只含有图楼层，供下载/加帖使用。
+	skeleton := ref.Floors
+	if err == nil && ref.Error == "" && len(skeleton) == 0 {
+		skeleton = ref.Posts
+	}
+	if err != nil || ref.Error != "" || len(skeleton) == 0 {
+		return true // XML 失败：走 HTML 分页通道（骨架+文本逐页来）
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.xml = ref
+	// XML 通道能拿到板块名：老主题行可能是空板块（HTML 兜底通道加的），
+	// 顺手补上，后续楼层才会落进 <板块>/<主题> 目录
+	a.Store.FillThreadForum(threadID, ref.Forum)
+	// XML 骨架全量替换内存与持久化缓存（保留已抓到的文本名）
+	newFloors := make([]forum.Floor, 0, len(skeleton))
+	newRows := make([]store.FloorRow, 0, len(skeleton))
+	for _, p := range skeleton {
+		fl := forum.Floor{ID: p.ForumPostID, FloorNo: p.FloorNo, SourceTitle: p.Title}
+		if t, ok := j.texts[p.ForumPostID]; ok {
+			fl.Text = t
+		}
+		for _, im := range p.Images {
+			fl.Images = append(fl.Images, forum.FloorImg{Main: im.PageURL, Thumb: im.ThumbURL})
+		}
+		newFloors = append(newFloors, fl)
+		newRows = append(newRows, floorRowOf(fl))
+	}
+	j.floors = newFloors
+	// 骨架顺序可能与 HTML 逐页顺序不同，已下发部分要重发一遍
+	// （前端按 postId 合并，不会出现重复行）
+	j.emitted = 0
+	a.Store.UpsertFloors(rowID, newRows, true)
+	a.Store.SaveFloorMeta(rowID, store.FloorMeta{NextURL: j.nextURL, Done: j.done})
+	// 顺手把主题行的"楼层总数"改成真实楼层数：老记录里存的是有图楼层数，
+	// 列表上会显示成"卡在 220 层"
+	imgTotal := 0
+	for _, p := range ref.Posts {
+		imgTotal += len(p.Images)
+	}
+	a.Store.SetThreadCounts(threadID, len(skeleton), imgTotal)
+	return true
+}
+
 // floorRowOf 楼层转持久化行。
 func floorRowOf(f forum.Floor) store.FloorRow {
 	b, _ := json.Marshal(f.Images)
@@ -1605,10 +2130,10 @@ func (a *App) ClearFloorCache(threadRowID int64) {
 	}
 	a.floorJobs.Delete(threadRowID)
 	if err := a.Store.DeleteFloorCache(threadRowID); err != nil {
-		a.Store.AddLog("WARN", "清除楼层缓存失败："+err.Error())
+		a.Store.AddLog("WARN", l10n.Tr("清除楼层缓存失败：", "failed to clear the post cache: ")+err.Error())
 		return
 	}
-	a.Store.AddLog("INFO", fmt.Sprintf("主题 #%d 的楼层缓存已清除", threadRowID))
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("主题 #%d 的楼层缓存已清除", "post cache of theme #%d cleared"), threadRowID))
 }
 
 // floorTextFor 查某楼层的文本名（缓存没有返回空，回退用 XML title）。
@@ -1736,7 +2261,7 @@ func (a *App) ConfirmFloors(threadRowID int64, postIDs []int64, useThreadTitle b
 	// row hiding its only floor inside a manage view
 	if n > 0 && len(ref.Posts) <= 1 {
 		a.Store.DeleteThread(threadRowID)
-		a.Store.AddLog("INFO", fmt.Sprintf("主题 #%d 仅 1 个楼层，已转为普通帖子", threadID))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("主题 #%d 仅 1 个楼层，已转为普通帖子", "theme #%d has only one post; converted to a regular post"), threadID))
 	}
 	msg := fmt.Sprintf("已加入 %d 个楼层到 Download", n)
 	a.Store.AddLog("INFO", msg)
@@ -1772,6 +2297,20 @@ func (a *App) ListLogs() ([]store.LogEntry, error) {
 		return nil, err
 	}
 	return a.Store.ListLogs(500)
+}
+
+// ClearLogs 清空日志表。界面上的"清空"按钮用它——历史日志里混着上一轮
+// 运行的报错，不清掉的话每次启动都会把旧错误一并倒出来，很容易被当成
+// "这次又出错了"（日志行的时间戳还都是显示时刻，更分不清）。
+func (a *App) ClearLogs() error {
+	if err := a.waitReady(); err != nil {
+		return err
+	}
+	if a.Store == nil {
+		return nil
+	}
+	_, err := a.Store.DB().Exec(`DELETE FROM log`)
+	return err
 }
 
 // RefreshPosts 重新读取指定条目的最新行（前端收到 posts:dirty 后调用）。
@@ -1811,7 +2350,7 @@ func (a *App) StartPosts(ids []int64) {
 	a.resetIdleNotify()
 	a.Pipe.Start(ids...)
 	a.PrioritizeRecover(ids)
-	a.Store.AddLog("INFO", fmt.Sprintf("开始下载 %d 个帖子", len(ids)))
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("开始下载 %d 个帖子", "downloading %d post(s)"), len(ids)))
 }
 
 func (a *App) StopPosts(ids []int64) {
@@ -1840,7 +2379,7 @@ func (a *App) StartAll() {
 		a.Pipe.Start(ids...)
 		a.PrioritizeRecover(ids)
 	}
-	a.Store.AddLog("INFO", "Start 全部")
+	a.Store.AddLog("INFO", l10n.Tr("Start 全部", "Start all"))
 }
 
 // postHasMissingFiles reports whether some image this post already counts as
@@ -1906,7 +2445,7 @@ func (a *App) ensureImageRows(postRowID int64) bool {
 			// 以前这里会整帖重建图片列表 → 已经下完的帖子一点“开始下载”
 			// 就全部重下。现在只把重复的那几条退回待下载，其余保持完成。
 			if n, rerr := a.Store.ResetDuplicateImageFiles(postRowID); rerr == nil && n > 0 {
-				a.Store.AddLog("INFO", fmt.Sprintf("post #%d 有 %d 条记录与其它图共用同一个文件，已退回待下载（其余保持完成）", p.ForumPostID, n))
+				a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("post #%d 有 %d 条记录与其它图共用同一个文件，已退回待下载（其余保持完成）", "post #%d: %d record(s) share the same file with another image; reset to pending (others kept as finished)"), p.ForumPostID, n))
 				a.Hub.MarkPostDirty(postRowID)
 				return true // 让调用方重新读取图片列表
 			}
@@ -1918,7 +2457,7 @@ func (a *App) ensureImageRows(postRowID int64) bool {
 	}
 	ref, err := a.Forum.FetchPost(p.ForumPostID)
 	if err != nil || ref.Error != "" || len(ref.Posts) == 0 {
-		a.Store.AddLog("WARN", fmt.Sprintf("post #%d 数量核对异常但重新拉取失败，按原列表下载", p.ForumPostID))
+		a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("post #%d 数量核对异常但重新拉取失败，按原列表下载", "post #%d: count check mismatch but re-fetch failed; downloading with the original list"), p.ForumPostID))
 		return false
 	}
 	if err := a.Store.DeletePostImages(postRowID); err != nil {
@@ -1938,7 +2477,8 @@ func (a *App) ensureImageRows(postRowID int64) bool {
 			n++
 		}
 	}
-	a.Store.AddLog("INFO", fmt.Sprintf("post #%d 文件数量核对异常（%d 条记录 / %d 个不同文件），已按图床重新解析并重建 %d 张图的下载列表",
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("post #%d 文件数量核对异常（%d 条记录 / %d 个不同文件），已按图床重新解析并重建 %d 张图的下载列表",
+		"post #%d: file count mismatch (%d record(s) / %d distinct files); re-parsed from the image host and rebuilt the download list for %d image(s)"),
 		p.ForumPostID, len(imgs), countFilesOf(imgs), n))
 	a.Hub.MarkPostDirty(postRowID)
 	return n > 0
@@ -2073,13 +2613,6 @@ func (a *App) RenamePost(rowID int64, title string) (string, error) {
 		return tr("该条目还没有文件夹，下载时会按新名称创建", "This item has no folder yet; it will be created with the new name"), nil
 	}
 	return msg, nil
-}
-
-func (a *App) SetPostDir(rowID int64, dir string) error {
-	if err := a.waitReady(); err != nil {
-		return err
-	}
-	return a.Store.SetPostDir(rowID, dir)
 }
 
 // DeleteThread 删除一条主题（thread 行），连同它下面的楼层一起删除。
@@ -2264,7 +2797,7 @@ func (a *App) removeLeftoverThreadDir(oldThreadTitle string, msgs []string) []st
 	}
 	if err := os.Remove(old); err == nil {
 		msgs = append(msgs, "已清理空的旧主题目录「"+name+"」")
-		a.Store.AddLog("INFO", "主题改名后清理空目录："+name)
+		a.Store.AddLog("INFO", l10n.Tr("主题改名后清理空目录：", "cleaned up empty folder after theme rename: ")+name)
 	}
 	return msgs
 }
@@ -2351,13 +2884,13 @@ func (a *App) OpenPath(path string) string {
 		ancestor := filepath.Dir(path)
 		for {
 			if st, e := os.Stat(ancestor); e == nil && st.IsDir() {
-				a.Store.AddLog("INFO", "「"+filepath.Base(path)+"」文件夹尚未创建，已打开："+ancestor)
+				a.Store.AddLog("INFO", l10n.Tr("「", "\u201c")+filepath.Base(path)+l10n.Tr("」文件夹尚未创建，已打开：", "\u201d folder does not exist yet; opened instead: ")+ancestor)
 				path = ancestor
 				break
 			}
 			up := filepath.Dir(ancestor)
 			if up == ancestor { // 到盘根还不存在：路径本身坏了
-				a.Store.AddLog("WARN", "路径不存在，无法打开："+path)
+				a.Store.AddLog("WARN", l10n.Tr("路径不存在，无法打开：", "path does not exist; cannot open: ")+path)
 				return ""
 			}
 			ancestor = up
@@ -2403,6 +2936,15 @@ func (a *App) SaveSettings(s settings.Settings) error {
 		return err
 	}
 	old := a.Settings.Get()
+	// 设置界面只提交表单里那些字段：窗口位置/尺寸、规则目录不在表单里，
+	// 传过来就是零值。以前直接 Set(s) 会把它们清掉 —— 表现就是"改个设置
+	// 之后窗口大小记忆失效"、"自定义的规则目录被重置"。这里用当前值兜底。
+	if s.WinW <= 0 || s.WinH <= 0 {
+		s.WinX, s.WinY, s.WinW, s.WinH, s.WinMax = old.WinX, old.WinY, old.WinW, old.WinH, old.WinMax
+	}
+	if strings.TrimSpace(s.HostsDir) == "" {
+		s.HostsDir = old.HostsDir
+	}
 	err := a.Settings.Set(s)
 	if err != nil {
 		return err
@@ -2417,7 +2959,7 @@ func (a *App) SaveSettings(s settings.Settings) error {
 		if a.Forum != nil {
 			a.Forum.SetDomain(s.ForumDomain)
 			a.Forum.SetMirrors(s.Mirrors)
-			a.Store.AddLog("INFO", "论坛域名/镜像已更新："+a.Forum.HostLabel())
+			a.Store.AddLog("INFO", l10n.Tr("论坛域名/镜像已更新：", "forum domain/mirrors updated: ")+a.Forum.HostLabel())
 		}
 	}
 	// 目录布局或下载根目录变了：还没开始下载的帖子立刻按新设置重新推导目录，
@@ -2427,11 +2969,11 @@ func (a *App) SaveSettings(s settings.Settings) error {
 	layoutChanged := old.PerPostFolder != s.PerPostFolder || old.FetchFloorTitle != s.FetchFloorTitle || old.SortByForum != s.SortByForum
 	if layoutChanged || old.DownloadDir != s.DownloadDir {
 		if n, err := a.Store.ClearPostDirsByStatus("ready"); err == nil && n > 0 {
-			a.Store.AddLog("INFO", fmt.Sprintf("下载目录设置已更新，%d 个未开始的帖子将按新结构下载", n))
+			a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("下载目录设置已更新，%d 个未开始的帖子将按新结构下载", "download folder setting updated; %d not-yet-started post(s) will use the new structure"), n))
 		}
 	}
 	if old.DownloadDir != s.DownloadDir {
-		a.Store.AddLog("INFO", "下载目录已改为 "+s.DownloadDir+"（已下载完成的帖子保持原位置）")
+		a.Store.AddLog("INFO", l10n.Tr("下载目录已改为 ", "download folder changed to ")+s.DownloadDir+l10n.Tr("（已下载完成的帖子保持原位置）", " (finished posts keep their original location)"))
 	}
 	return nil
 }
@@ -2495,7 +3037,7 @@ func (a *App) logClose(msg string) {
 	if a.Settings != nil {
 		tray = a.Settings.Get().ConfirmOnClose
 	}
-	a.Store.AddLog("INFO", fmt.Sprintf("%s（确认框开关=%v）", msg, tray))
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("%s（确认框开关=%v）", "%s (confirm-dialog setting=%v)"), msg, tray))
 }
 
 // Quit 请求退出（菜单 / 托盘）：还有任务在跑就弹确认框，不再直接掐断下载。
@@ -2521,6 +3063,9 @@ func (a *App) NotifyCloseAskShown() {
 
 // ForceQuit 真正退出（确认框的“强制退出”走这里，不再询问）。
 func (a *App) ForceQuit() {
+	// 菜单“退出”/托盘走的是这里，不经过 OnBeforeClose：不在这存一次，
+	// 用户用菜单退出时窗口尺寸就白调了。
+	a.saveWindowBounds(a.ctx)
 	a.quitting = true
 	if a.ctx != nil {
 		wruntime.Quit(a.ctx)
@@ -2629,7 +3174,7 @@ func (a *App) handleQueueIdle() {
 	// 留 60 秒反悔时间：shutdown /a 可取消
 	if err := exec.Command("shutdown", "/s", "/t", "60", "/c", "ViperRipper New: 下载任务已全部完成").Run(); err != nil {
 		if a.Store != nil {
-			a.Store.AddLog("WARN", "自动关机失败："+err.Error())
+			a.Store.AddLog("WARN", l10n.Tr("自动关机失败：", "auto shutdown failed: ")+err.Error())
 		}
 		a.shutdownMu.Lock()
 		a.shutdownArmed = false
@@ -2653,7 +3198,7 @@ func (a *App) restartExtBridge(s settings.Settings) {
 	a.extB = nil
 	if !s.ExtBridgeEnabled {
 		if a.Store != nil {
-			a.Store.AddLog("INFO", "浏览器扩展桥接已关闭")
+			a.Store.AddLog("INFO", l10n.Tr("浏览器扩展桥接已关闭", "browser extension bridge is disabled"))
 		}
 		return
 	}
@@ -2704,26 +3249,15 @@ func (a *App) SetExtBridge(enabled bool, port int) (map[string]any, error) {
 	return a.ExtBridgeStatus(), nil
 }
 
-// uiLang 界面语言（"zh" / "en"）。前端启动时通过 SetUILang 同步；
-// 窗口内文案由前端 i18n 处理，这里只管后端生成、会显示到界面的文案
-// （原生对话框标题、体检报告、错误提示、导入回执等）。
-var uiLang = "zh"
-
 // tr 按当前语言挑中文或英文。
-func tr(zh, en string) string {
-	if uiLang == "en" {
-		return en
-	}
-	return zh
-}
+func tr(zh, en string) string { return l10n.Tr(zh, en) }
 
 // SetUILang 记录界面语言，供后端弹的原生对话框选标题。
 func (a *App) SetUILang(lang string) {
 	if lang != "en" && lang != "zh" {
 		return
 	}
-	uiLang = lang
-	host.SetLang(lang) // 规则体检/校验消息也在后端拼
+	l10n.SetLang(lang) // host 等内部包的日志/错误文案也从这里取语言
 }
 
 // tr 按当前界面语言挑中文或英文文案。
@@ -2783,7 +3317,7 @@ func (a *App) HostToggleMany(ids []string, enabled bool) map[string]any {
 	}
 	ok, bad := a.Hosts.SetEnabledByIDs(ids, enabled)
 	if ok > 0 {
-		a.Store.AddLog("INFO", fmt.Sprintf("批量%s %d 条规则（失败 %d）", enableWord(enabled), ok, bad))
+		a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("批量%s %d 条规则（失败 %d）", "bulk %s %d rule(s) (%d failed)"), enableWord(enabled), ok, bad))
 	}
 	return map[string]any{"ok": ok, "failed": bad}
 }
@@ -2795,16 +3329,16 @@ func (a *App) HostDeleteMany(ids []string) map[string]any {
 	}
 	ok, bad := a.Hosts.DeleteByIDs(ids)
 	if ok > 0 {
-		a.Store.AddLog("WARN", fmt.Sprintf("批量删除 %d 条规则（失败 %d）", ok, bad))
+		a.Store.AddLog("WARN", fmt.Sprintf(l10n.Tr("批量删除 %d 条规则（失败 %d）", "bulk deleted %d rule(s) (%d failed)"), ok, bad))
 	}
 	return map[string]any{"ok": ok, "failed": bad}
 }
 
 func enableWord(b bool) string {
 	if b {
-		return "启用"
+		return l10n.Tr("启用", "enable")
 	}
-	return "停用"
+	return l10n.Tr("停用", "disable")
 }
 
 func (a *App) HostDelete(ruleID string) error {
@@ -2916,7 +3450,7 @@ func (a *App) SetHostsDir(dir string, migrate bool) (map[string]any, error) {
 	if err := a.Settings.Set(s); err != nil {
 		return nil, err
 	}
-	a.Store.AddLog("INFO", fmt.Sprintf("规则目录已切换到 %s（复制 %d，跳过 %d）", abs, copied, skipped))
+	a.Store.AddLog("INFO", fmt.Sprintf(l10n.Tr("规则目录已切换到 %s（复制 %d，跳过 %d）", "rules folder switched to %s (copied %d, skipped %d)"), abs, copied, skipped))
 	return map[string]any{
 		"dir":     abs,
 		"copied":  copied,
@@ -2987,7 +3521,7 @@ func (a *App) ExportData() (string, error) {
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		return "", err
 	}
-	a.Store.AddLog("INFO", "已导出数据到 "+path)
+	a.Store.AddLog("INFO", l10n.Tr("已导出数据到 ", "data exported to ")+path)
 	return path, nil
 }
 
@@ -3025,7 +3559,7 @@ func (a *App) ImportData() (string, error) {
 				}
 				n, err := a.Store.ImportPosts(ps, imgs)
 				if err != nil {
-					a.Store.AddLog("ERROR", "导入下载条目失败（"+filepath.Base(p)+"）："+err.Error())
+					a.Store.AddLog("ERROR", l10n.Tr("导入下载条目失败（", "failed to import download item (")+filepath.Base(p)+l10n.Tr("）：", "): ")+err.Error())
 				}
 				totalPosts += n
 			}
@@ -3040,7 +3574,7 @@ func (a *App) ImportData() (string, error) {
 	// 导入历史写回数据目录（多个文件时以后导入的为准），恢复"导入历史"页
 	if lastImportLog != nil {
 		if err := os.WriteFile(filepath.Join(a.dataDir, importLogFile), lastImportLog, 0o644); err != nil {
-			a.Store.AddLog("ERROR", "导入历史写回失败："+err.Error())
+			a.Store.AddLog("ERROR", l10n.Tr("导入历史写回失败：", "failed to write back the import history: ")+err.Error())
 		}
 	}
 	msg := fmt.Sprintf("已导入 %d 个主题、%d 个下载条目", total, totalPosts)
@@ -3056,9 +3590,9 @@ func (a *App) Version() string { return "0.1.0" }
 // LogFromFrontend records JS-side errors into the Log tab so nothing fails silently.
 func (a *App) LogFromFrontend(level, msg string) {
 	if a.waitReady() == nil {
-		a.Store.AddLog(level, "前端: "+msg)
+		a.Store.AddLog(level, l10n.Tr("前端: ", "frontend: ")+msg)
 	}
-	a.Hub.Log(level, "前端: "+msg)
+	a.Hub.Log(level, l10n.Tr("前端: ", "frontend: ")+msg)
 }
 
 func (a *App) DataDir() string { return a.dataDir }
@@ -3076,9 +3610,9 @@ func (a *App) LoginNow(username, password string) error {
 	err := a.Forum.Login(username, password)
 	if err == nil {
 		if u := a.Forum.CurrentUser(); u != "" {
-			a.Store.AddLog("INFO", "登录成功（"+u+"）")
+			a.Store.AddLog("INFO", l10n.Tr("登录成功（", "login succeeded (")+u+l10n.Tr("）", ")"))
 		} else {
-			a.Store.AddLog("INFO", "登录成功")
+			a.Store.AddLog("INFO", l10n.Tr("登录成功", "login succeeded"))
 		}
 		// 用户名跟着登录一起记下来：否则用户改了输入框直接点"立即登录"，
 		// 界面上登进去了，设置里还是旧名字。
@@ -3088,7 +3622,7 @@ func (a *App) LoginNow(username, password string) error {
 		}
 		a.persistAuthCookies()
 	} else {
-		a.Hub.Log("ERROR", "登录失败："+err.Error())
+		a.Hub.Log("ERROR", l10n.Tr("登录失败：", "login failed: ")+err.Error())
 	}
 	a.emitLoginChanged()
 	return err
@@ -3120,13 +3654,13 @@ func (a *App) OpenWebLogin() string {
 	}
 	proxyAddr := strings.TrimSpace(a.Settings.Get().Proxy)
 	cmd := exec.Command(exe, "--weblogin", profileDir, domain,
-		"https://"+domain+"/login.php?do=login", proxyAddr, resultFile)
+		"https://"+domain+"/login.php?do=login", proxyAddr, resultFile, l10n.Lang())
 	if err := cmd.Start(); err != nil {
 		a.webLoginMu.Unlock()
 		return tr("启动登录窗口失败：", "Failed to open the login window: ") + err.Error()
 	}
 	a.webLoginCmd = cmd
-	a.logf("INFO", "已打开网页登录窗口（%s）", domain)
+	a.logf("INFO", l10n.Tr("已打开网页登录窗口（%s）", "opened the web login window (%s)"), domain)
 	go func() {
 		defer func() {
 			os.Remove(resultFile)
@@ -3144,7 +3678,7 @@ func (a *App) OpenWebLogin() string {
 			}
 			for _, line := range strings.Split(string(raw[logSeen:]), "\n") {
 				if line = strings.TrimSpace(line); line != "" {
-					a.Store.AddLog("INFO", "登录窗口 "+line)
+					a.Store.AddLog("INFO", l10n.Tr("登录窗口 ", "login window: ")+line)
 				}
 			}
 			logSeen = len(raw)
@@ -3178,10 +3712,10 @@ func (a *App) OpenWebLogin() string {
 					continue
 				}
 				if u := a.Forum.CurrentUser(); u != "" {
-					a.Store.AddLog("INFO", "网页登录成功（"+u+"）")
+					a.Store.AddLog("INFO", l10n.Tr("网页登录成功（", "web login succeeded (")+u+l10n.Tr("）", ")"))
 				} else {
 					// 登录本身成功了，只是论坛主题的导航栏没匹配到用户名
-					a.Store.AddLog("INFO", "网页登录成功（未能识别用户名，不影响下载/点赞）")
+					a.Store.AddLog("INFO", l10n.Tr("网页登录成功（未能识别用户名，不影响下载/点赞）", "web login succeeded (username not recognized; downloads/thanks are unaffected)"))
 				}
 				a.persistAuthCookies()
 				a.emitLoginChanged()
@@ -3193,17 +3727,32 @@ func (a *App) OpenWebLogin() string {
 
 // ---------- Cloudflare 人机验证 ----------
 
+// cfTargetsPayload 待验证域名 + 各自最近一次触发验证的图片页链接，给前端
+// 显示提示条、以及点"打开验证窗口"时用真实地址（不然打开的是站点根目录）。
+func cfTargetsPayload() []map[string]string {
+	out := []map[string]string{}
+	for _, t := range cfguard.Default.PendingTargets() {
+		out = append(out, map[string]string{"host": t.Host, "url": t.URL})
+	}
+	return out
+}
+
 // onChallengeNeed 在某个图床返回“你是人吗”拦截页时调用（cfguard 已按域名
 // 做 20 秒防抖，一批图不会刷屏）。
 func (a *App) onChallengeNeed(ch *cfguard.Challenge) {
 	if ch == nil {
 		return
 	}
-	a.logf("WARN", "%s 需要人机验证，点提示条可打开验证窗口", ch.Host)
+	a.logf("WARN", l10n.Tr("%s 需要人机验证，点提示条可打开验证窗口", "%s requires human verification — click the banner to open the verification window"), ch.Host)
 	if a.ctx != nil {
+		// pending 是"当前所有还没过验证的域名"：一次下载会同时撞上 vipr.im /
+		// i6.vipr.im / i7.vipr.im 等多个域名，界面要能一次全列出来，而且
+		// 任何一路过完都不能把别人的提示条一起关掉。
 		wruntime.EventsEmit(a.ctx, "cf:need", map[string]any{
-			"host": ch.Host,
-			"url":  ch.URL,
+			"host":    ch.Host,
+			"url":     ch.URL,
+			"pending": cfguard.Default.PendingHosts(),
+			"targets": cfTargetsPayload(),
 		})
 	}
 }
@@ -3216,55 +3765,153 @@ func (a *App) onChallengePass(host string) {
 			a.Store.SetKV("cfsessions", string(raw))
 		}
 	}
-	a.logf("INFO", "已取得 %s 的验证凭证，准备重新下载之前失败的图片", host)
+	a.logf("INFO", l10n.Tr("已取得 %s 的验证凭证，准备重新下载之前失败的图片", "obtained the verification credential for %s; re-downloading previously failed images"), host)
 	if a.ctx != nil {
-		wruntime.EventsEmit(a.ctx, "cf:passed", map[string]any{"host": host})
+		wruntime.EventsEmit(a.ctx, "cf:passed", map[string]any{
+			"host":    host,
+			"pending": cfguard.Default.PendingHosts(),
+			"targets": cfTargetsPayload(),
+		})
 	}
 	a.retryHostFailures(host)
 }
 
+// ChallengeHosts 当前还需要人机验证的域名（界面重开/刷新提示条时用）。
+func (a *App) ChallengeHosts() []string {
+	return cfguard.Default.PendingHosts()
+}
+
+// 人机验证通过后自动重下的上限。以前是全库无上限：一次验证把库里所有
+// 历史失败帖（实测 14 帖 × 上百张图）全部重置重下，几百个请求同时冲出去，
+// 代理和站点一起被打爆，日志里满屏 refused / timeout / 再次被拦。
+const (
+	retryHostMaxPosts   = 2  // 没有选中帖子时，最多重下几个帖子
+	retryHostMaxPerPost = 50 // 每个帖子最多重置多少张失败图
+)
+
 // retryHostFailures 把该域名下失败的图片退回待下载，并重新启动它们所在的帖子。
+// 收紧版：优先只重下"用户正在看的那条帖子"，否则取失败最多的 2 个；每帖最多
+// 重置 50 张。剩下的保持 error 不动——用户想继续，在列表里点重试即可。
 func (a *App) retryHostFailures(host string) {
 	if a.Store == nil || a.Pipe == nil || host == "" {
 		return
 	}
 	like := "%" + strings.ToLower(host) + "%"
 	rows, err := a.Store.DB().Query(
-		`SELECT DISTINCT post_row_id FROM image
-		 WHERE state='error' AND (lower(page_url) LIKE ? OR lower(direct_url) LIKE ?)`, like, like)
+		`SELECT post_row_id, COUNT(*) FROM image
+		 WHERE state='error' AND (lower(page_url) LIKE ? OR lower(direct_url) LIKE ?)
+		 GROUP BY post_row_id`, like, like)
 	if err != nil {
 		return
 	}
-	var ids []int64
+	type hostCand struct {
+		id    int64
+		count int
+	}
+	var cands []hostCand
 	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		var c hostCand
+		if rows.Scan(&c.id, &c.count) == nil {
+			cands = append(cands, c)
 		}
 	}
 	rows.Close()
-	if len(ids) == 0 {
+	totalPosts := len(cands)
+	if totalPosts == 0 {
 		return
 	}
-	if _, err := a.Store.DB().Exec(
-		`UPDATE image SET state='pending', error_msg='' 
-		 WHERE state='error' AND (lower(page_url) LIKE ? OR lower(direct_url) LIKE ?)`, like, like); err != nil {
-		a.logf("WARN", "重置失败图片时出错：%v", err)
+	a.activeMu.Lock()
+	active := a.activePost
+	a.activeMu.Unlock()
+	// 正在看的那条排最前，其余按失败图数量降序（失败的多的先救）
+	sort.SliceStable(cands, func(i, j int) bool {
+		if (cands[i].id == active) != (cands[j].id == active) {
+			return cands[i].id == active
+		}
+		return cands[i].count > cands[j].count
+	})
+	picked := cands
+	// 有选中帖子就只救它一个，别把别的帖子也拖进来一起跑
+	if active != 0 && cands[0].id == active {
+		picked = cands[:1]
+	} else if len(picked) > retryHostMaxPosts {
+		picked = picked[:retryHostMaxPosts]
+	}
+
+	var postIDs []int64
+	resetImages := 0
+	for _, c := range picked {
+		idRows, qerr := a.Store.DB().Query(
+			`SELECT id FROM image WHERE post_row_id=? AND state='error'
+			   AND (lower(page_url) LIKE ? OR lower(direct_url) LIKE ?) LIMIT ?`,
+			c.id, like, like, retryHostMaxPerPost)
+		if qerr != nil {
+			continue
+		}
+		var imgIDs []int64
+		for idRows.Next() {
+			var iid int64
+			if idRows.Scan(&iid) == nil {
+				imgIDs = append(imgIDs, iid)
+			}
+		}
+		idRows.Close()
+		if len(imgIDs) == 0 {
+			continue
+		}
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(imgIDs)), ",")
+		args := make([]any, len(imgIDs))
+		for i, v := range imgIDs {
+			args[i] = v
+		}
+		if _, uerr := a.Store.DB().Exec(
+			`UPDATE image SET state='pending', error_msg='' WHERE id IN (`+marks+`)`, args...); uerr != nil {
+			a.logf("WARN", l10n.Tr("重置失败图片时出错：%v", "error while resetting failed images: %v"), uerr)
+			continue
+		}
+		postIDs = append(postIDs, c.id)
+		resetImages += len(imgIDs)
+	}
+	if len(postIDs) == 0 {
 		return
 	}
-	a.logf("INFO", "重新下载 %d 个帖子中被人机验证拦下的图片", len(ids))
-	a.StartPosts(ids)
+	a.logf("INFO", l10n.Tr("人机验证已通过：先重下 %d 张失败图（来自 %d 个帖子，每帖上限 %d 张）",
+		"verification passed: retrying %d failed image(s) from %d post(s) first (max %d per post)"),
+		resetImages, len(postIDs), retryHostMaxPerPost)
+	if rest := totalPosts - len(postIDs); rest > 0 {
+		a.logf("INFO", l10n.Tr("其余 %d 个帖子的失败图先不自动重下，需要时在列表里点对应帖子重试",
+			"the other %d post(s) keep their failed images; hit retry on them when you want"),
+			rest)
+	}
+	a.StartPosts(postIDs)
 }
 
 // OpenChallengeWindow 打开人机验证小窗口：用户在窗口里点完“确认是人类”后，
 // 子进程把该域名的 cookie 与窗口真实 UA 写回，主程序收下并自动续下失败的图。
 func (a *App) OpenChallengeWindow(host, targetURL string) string {
+	return a.openChallengeWin(host, targetURL, false)
+}
+
+// openChallengeWin 打开验证窗口。autoClose=true（批量验证）时，一旦收到该
+// 域名的凭证就等 1.5 秒把窗口自己关掉，好让批量队列接着弹下一个，用户不用
+// 每次回来手动关窗。
+func (a *App) openChallengeWin(host, targetURL string, autoClose bool) string {
 	if err := a.waitReady(); err != nil {
 		return err.Error()
 	}
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return tr("缺少域名", "missing domain")
+	}
+	if strings.TrimSpace(targetURL) == "" {
+		// 没给具体链接时用这个域名最近被拦的那张图片页，最后才退回站点根
+		// （根目录经常是空页面，用户看不到图也就没法完成验证）
+		for _, t := range cfguard.Default.PendingTargets() {
+			if t.Host == host && strings.TrimSpace(t.URL) != "" {
+				targetURL = t.URL
+				break
+			}
+		}
 	}
 	if strings.TrimSpace(targetURL) == "" {
 		targetURL = "https://" + host + "/"
@@ -3281,16 +3928,20 @@ func (a *App) OpenChallengeWindow(host, targetURL string) string {
 		return err.Error()
 	}
 	proxyAddr := strings.TrimSpace(a.Settings.Get().Proxy)
-	cmd := exec.Command(exe, "--webverify", profileDir, host, targetURL, proxyAddr, resultFile)
+	cmd := exec.Command(exe, "--webverify", profileDir, host, targetURL, proxyAddr, resultFile, l10n.Lang())
 	if err := cmd.Start(); err != nil {
 		a.webLoginMu.Unlock()
 		return tr("启动验证窗口失败：", "Failed to open the verify window: ") + err.Error()
 	}
-	a.logf("INFO", "已打开 %s 的人机验证窗口", host)
+	a.logf("INFO", l10n.Tr("已打开 %s 的人机验证窗口", "opened the human verification window for %s"), host)
 	go func() {
 		defer func() {
 			os.Remove(resultFile)
 			a.webLoginMu.Unlock()
+			// 批量验证：这个窗口关掉后接着开下一个（必须先放锁，下一个窗口
+			// 进来要 TryLock）。当前域名没拿到凭证（用户直接关了）就中断整批，
+			// 免得一路弹下去。
+			a.challengeBatchNext(host)
 		}()
 		seen := ""
 		logFile := resultFile + ".log"
@@ -3302,10 +3953,35 @@ func (a *App) OpenChallengeWindow(host, targetURL string) string {
 			}
 			for _, line := range strings.Split(string(raw[logSeen:]), "\n") {
 				if line = strings.TrimSpace(line); line != "" && !strings.Contains(line, "诊断") {
-					a.Store.AddLog("INFO", "验证窗口 "+line)
+					a.Store.AddLog("INFO", l10n.Tr("验证窗口 ", "verification window: ")+line)
 				}
 			}
 			logSeen = len(raw)
+		}
+		// consumeResult 读一次子进程回写的凭证文件。窗口关掉的瞬间也要再读一次：
+		// 用户可能刚点完"确认是人类"就立刻关窗，只剩轮询来不及处理，那样凭证
+		// 会丢（批量验证还会误判成"没通过"而中断）。
+		consumeResult := func() {
+			raw, err := os.ReadFile(resultFile)
+			if err != nil || len(raw) == 0 || string(raw) == seen {
+				return
+			}
+			payload, ok := loginwin.ParsePayload(raw)
+			if !ok || len(payload.Cookies) == 0 {
+				return
+			}
+			seen = string(raw)
+			a.logf("INFO", l10n.Tr("收到 %s 的验证凭证（%d 个 cookie）", "received the verification credential for %s (%d cookie(s))"), host, len(payload.Cookies))
+			// Set 会触发 onChallengePass：持久化凭证并自动重下失败的图
+			cfguard.Default.Set(host, payload.Cookies, payload.UserAgent)
+			if autoClose && cmd.Process != nil {
+				// 批量验证：过完就自动关窗（留 1.5 秒让页面把"验证成功"显示出来），
+				// 窗口退出的 defer 会接着弹下一个域名
+				go func() {
+					time.Sleep(1500 * time.Millisecond)
+					_ = cmd.Process.Kill()
+				}()
+			}
 		}
 		exited := make(chan struct{})
 		go func() { cmd.Wait(); close(exited) }()
@@ -3315,26 +3991,105 @@ func (a *App) OpenChallengeWindow(host, targetURL string) string {
 			select {
 			case <-exited:
 				pollLogs()
+				consumeResult() // 关窗前刚写完的凭证别丢
 				os.Remove(logFile)
 				return
 			case <-tick.C:
 				pollLogs()
-				raw, err := os.ReadFile(resultFile)
-				if err != nil || len(raw) == 0 || string(raw) == seen {
-					continue
-				}
-				payload, ok := loginwin.ParsePayload(raw)
-				if !ok || len(payload.Cookies) == 0 {
-					continue
-				}
-				seen = string(raw)
-				a.logf("INFO", "收到 %s 的验证凭证（%d 个 cookie）", host, len(payload.Cookies))
-				// Set 会触发 onChallengePass：持久化凭证并自动重下失败的图
-				cfguard.Default.Set(host, payload.Cookies, payload.UserAgent)
+				consumeResult()
 			}
 		}
 	}()
 	return ""
+}
+
+// OpenChallengeAll 一键批量验证：把当前还需要人机验证的域名（父域优先）排队，
+// 依次弹窗。用户在窗口里点完“确认是人类”关闭后自动开下一个，直到全部通过；
+// 中途某个窗口没验证就直接关掉，则整批中断（不会一直弹）。
+func (a *App) OpenChallengeAll() string {
+	if err := a.waitReady(); err != nil {
+		return err.Error()
+	}
+	targets := a.challengeOrder(cfguard.Default.PendingTargets())
+	if len(targets) == 0 {
+		return tr("当前没有需要人机验证的域名", "no host needs a human check right now")
+	}
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Host)
+	}
+	a.chBatchMu.Lock()
+	a.chBatch = append([]cfguard.Challenge{}, targets[1:]...)
+	a.chBatchMu.Unlock()
+	a.logf("INFO", l10n.Tr("开始批量人机验证：%d 个域名（%s）", "starting batched human verification: %d host(s) (%s)"), len(targets), strings.Join(names, ", "))
+	// 用那张被拦住的图片页地址开窗口：直接开 https://host/ 往往是空页面，
+	// 用户看不到图，也就没法完成验证
+	if msg := a.openChallengeWin(targets[0].Host, targets[0].URL, true); msg != "" {
+		// 第一个窗口都没开起来（例如已有窗口占着），别留一个悬着的队列
+		a.chBatchMu.Lock()
+		a.chBatch = nil
+		a.chBatchMu.Unlock()
+		return msg
+	}
+	return ""
+}
+
+// challengeOrder 父域优先（域名短的先过）：过了 vipr.im 再处理 i6./i7. 子域，// 子域自己的 cf_clearance 仍然要单独过一次。
+func (a *App) challengeOrder(in []cfguard.Challenge) []cfguard.Challenge {
+	out := append([]cfguard.Challenge{}, in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if len(out[i].Host) != len(out[j].Host) {
+			return len(out[i].Host) < len(out[j].Host)
+		}
+		return out[i].Host < out[j].Host
+	})
+	return out
+}
+
+// challengeBatchNext 一个验证窗口关掉后调用：这个域名确实拿到凭证就开下一个，
+// 否则清空队列（用户放弃了）。
+func (a *App) challengeBatchNext(closedHost string) {
+	a.chBatchMu.Lock()
+	if len(a.chBatch) == 0 {
+		a.chBatchMu.Unlock()
+		a.emitCfPending()
+		return
+	}
+	if cfguard.Default.Get(closedHost) == nil {
+		left := len(a.chBatch)
+		a.chBatch = nil
+		a.chBatchMu.Unlock()
+		a.logf("WARN", l10n.Tr("%s 没有完成验证，批量验证已停止（还剩 %d 个域名）", "%s was not verified; batched verification stopped (%d host(s) left)"), closedHost, left)
+		a.emitCfPending()
+		return
+	}
+	next := a.chBatch[0]
+	a.chBatch = a.chBatch[1:]
+	a.chBatchMu.Unlock()
+	a.emitCfPending()
+	a.logf("INFO", l10n.Tr("继续验证下一个域名：%s", "continuing with the next host: %s"), next.Host)
+	if msg := a.openChallengeWin(next.Host, next.URL, true); msg != "" {
+		a.logf("WARN", l10n.Tr("打开 %s 的验证窗口失败：%s", "failed to open the verify window for %s: %s"), next.Host, msg)
+	}
+}
+
+// CancelChallengeBatch 用户点“稍后”/关提示条：排队的域名不再自动弹窗。
+func (a *App) CancelChallengeBatch() error {
+	a.chBatchMu.Lock()
+	a.chBatch = nil
+	a.chBatchMu.Unlock()
+	return nil
+}
+
+// emitCfPending 把最新的待验证域名表推给界面（批量验证每关一个窗口推一次）。
+func (a *App) emitCfPending() {
+	if a.ctx == nil {
+		return
+	}
+	wruntime.EventsEmit(a.ctx, "cf:pending", map[string]any{
+		"pending": cfguard.Default.PendingHosts(),
+		"targets": cfTargetsPayload(),
+	})
 }
 
 // LogoutNow drops the forum session everywhere: the downloader's cookies,
@@ -3343,7 +4098,7 @@ func (a *App) OpenChallengeWindow(host, targetURL string) string {
 func (a *App) LogoutNow() {
 	a.Forum.Logout()
 	a.Store.SetKV("authcookies", "")
-	a.Store.AddLog("INFO", "已注销论坛登录")
+	a.Store.AddLog("INFO", l10n.Tr("已注销论坛登录", "forum login signed out"))
 	if a.webLoginCmd != nil {
 		signal := filepath.Join(os.TempDir(), fmt.Sprintf("vr-weblogin-%d.logout", time.Now().UnixNano()))
 		os.WriteFile(signal, []byte("logout"), 0o644)

@@ -13,6 +13,8 @@ import (
 	_ "modernc.org/sqlite"
 
 	bolt "go.etcd.io/bbolt"
+
+	"viperipper/internal/l10n"
 )
 
 // Post states (REDESIGN §2.2): ready | downloading | paused | error | done
@@ -36,7 +38,10 @@ type Post struct {
 	// 同样要按板块分类，所以板块必须记在 post 自己身上，不能只靠 thread 表反查。
 	Forum string `json:"forum"`
 	// Mark 用户手动标记的颜色（空串=未标记）。只是列表上的视觉标记，不影响下载。
-	Mark         string `json:"mark"`
+	Mark string `json:"mark"`
+	// PvImgID 列表预览列选中的图片（0=默认取该条目首图）。图床缩略图失效时
+	// 用户右键/双击随机换过一张，选择要落库，重开程序仍然是换过的那张。
+	PvImgID      int64  `json:"pvImgId"`
 	State        string `json:"status"`
 	CreatedAt    string `json:"createdAt"`
 	DownloadedAt string `json:"downloadedAt"`
@@ -57,6 +62,7 @@ type Thread struct {
 	CreatedAt     string `json:"createdAt"`
 	LastScannedAt int64  `json:"scanned"` // unix ts of last vr.php scan
 	Mark          string `json:"mark"`    // 用户手动标记的颜色（空串=未标记）
+	ThumbURL      string `json:"thumbUrl"` // 主题首图（未选楼层时列表预览用；空串=还没抓到）
 }
 
 type Image struct {
@@ -117,7 +123,7 @@ func Open(dataDir string) (*Store, error) {
 	if err != nil {
 		db.Close()
 		if strings.Contains(err.Error(), "timeout") {
-			return nil, fmt.Errorf("数据库被另一个实例占用——请先关闭已打开的 ViperRipper New 窗口再启动")
+			return nil, fmt.Errorf("%s", l10n.Tr("数据库被另一个实例占用——请先关闭已打开的 ViperRipper New 窗口再启动", "the database is locked by another instance — close the open ViperRipper New window and restart"))
 		}
 		return nil, err
 	}
@@ -166,6 +172,7 @@ func migrate(db *sql.DB) error {
 			dir TEXT NOT NULL DEFAULT '',
 			forum TEXT NOT NULL DEFAULT '',
 			mark TEXT NOT NULL DEFAULT '',
+			pv_img_id INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'ready',
 			created_at TEXT NOT NULL,
 			downloaded_at TEXT NOT NULL DEFAULT ''
@@ -212,6 +219,15 @@ func migrate(db *sql.DB) error {
 			next_url TEXT NOT NULL DEFAULT '',
 			done INTEGER NOT NULL DEFAULT 0
 		)`,
+		// floor_pick 楼层选择器里"随机换过的那张缩略图"的选择（图片在楼层
+		// images 数组里的下标）。单独一张表，楼层缓存重抓覆盖 images 时不会
+		// 把它冲掉；下标越界时回退首图。
+		`CREATE TABLE IF NOT EXISTS floor_pick(
+			row_id INTEGER NOT NULL,
+			post_id INTEGER NOT NULL,
+			idx INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (row_id, post_id)
+		)`,
 	}
 	for _, q := range stmts {
 		if _, err := db.Exec(q); err != nil {
@@ -235,6 +251,14 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if err := addColumn(db, "thread", "mark", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// 旧库升级：thread.thumb_url（主题首图，未选楼层时列表预览用）
+	if err := addColumn(db, "thread", "thumb_url", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// 旧库升级：post.pv_img_id（列表预览列随机换过的图片，见 Post.PvImgID）
+	if err := addColumn(db, "post", "pv_img_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	// 老数据回填：有 thread 行的按主题表补板块（纯本地操作，不发请求）
@@ -281,12 +305,12 @@ func addColumn(db *sql.DB, table, col, decl string) error {
 func (s *Store) UpsertThread(t *Thread) error {
 	// forum 用 COALESCE 保留旧值：某次抓取（如 HTML 兜底通道）解析不出板块时
 	// 不冲掉数据库里已有的正确板块名，否则下载目录推导会变、触发文件自动搬迁
-	_, err := s.db.Exec(`INSERT INTO thread(thread_id,title,url,forum,post_count,img_count,created_at,scanned)
-		VALUES(?,?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO thread(thread_id,title,url,forum,post_count,img_count,created_at,scanned,thumb_url)
+		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, url=excluded.url,
 		forum=COALESCE(NULLIF(excluded.forum,''), thread.forum),
 		post_count=excluded.post_count, img_count=excluded.img_count, scanned=excluded.scanned`,
-		t.ForumThreadID, t.Title, t.URL, t.Forum, t.PostCount, t.ImgCount, t.CreatedAt, t.LastScannedAt)
+		t.ForumThreadID, t.Title, t.URL, t.Forum, t.PostCount, t.ImgCount, t.CreatedAt, t.LastScannedAt, t.ThumbURL)
 	return err
 }
 
@@ -300,6 +324,16 @@ func (s *Store) FillThreadForum(forumThreadID int64, forum string) {
 	s.db.Exec(`UPDATE thread SET forum=? WHERE thread_id=? AND COALESCE(forum,'')=''`, forum, forumThreadID)
 }
 
+// SetThreadCounts 用 XML 骨架的真实楼层数刷新主题行。早期版本把"有图楼层
+// 数"当成楼层总数写进 post_count，长主题因此少显示几十上百层（看到"只到
+// 220 层"）。打开楼层选择器拿到全量骨架后就地纠正，不用删了重加。
+func (s *Store) SetThreadCounts(forumThreadID int64, postCount, imgCount int) {
+	if forumThreadID == 0 || postCount <= 0 {
+		return
+	}
+	s.db.Exec(`UPDATE thread SET post_count=?, img_count=? WHERE thread_id=?`, postCount, imgCount, forumThreadID)
+}
+
 // HasThreadRow reports whether a Thread row already exists for this forum
 // thread id (used to flag re-added links as duplicates).
 func (s *Store) HasThreadRow(forumThreadID int64) bool {
@@ -309,7 +343,7 @@ func (s *Store) HasThreadRow(forumThreadID int64) bool {
 }
 
 func (s *Store) ListThreads() ([]Thread, error) {
-	rows, err := s.db.Query(`SELECT id,thread_id,title,url,forum,post_count,img_count,created_at,scanned,mark FROM thread ORDER BY created_at DESC, id DESC`)
+	rows, err := s.db.Query(`SELECT id,thread_id,title,url,forum,post_count,img_count,created_at,scanned,mark,thumb_url FROM thread ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +351,35 @@ func (s *Store) ListThreads() ([]Thread, error) {
 	var out []Thread
 	for rows.Next() {
 		var t Thread
-		if err := rows.Scan(&t.ID, &t.ForumThreadID, &t.Title, &t.URL, &t.Forum, &t.PostCount, &t.ImgCount, &t.CreatedAt, &t.LastScannedAt, &t.Mark); err != nil {
+		if err := rows.Scan(&t.ID, &t.ForumThreadID, &t.Title, &t.URL, &t.Forum, &t.PostCount, &t.ImgCount, &t.CreatedAt, &t.LastScannedAt, &t.Mark, &t.ThumbURL); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// SetThreadThumb 记录主题首图（后台补抓线程在抓到后调用；空串不写，避免
+// 一次抓取失败把已有的图冲掉）。
+func (s *Store) SetThreadThumb(rowID int64, url string) {
+	if rowID == 0 || url == "" {
+		return
+	}
+	s.db.Exec(`UPDATE thread SET thumb_url=? WHERE id=?`, url, rowID)
+}
+
+// ThreadsWithoutThumb 列出还没抓到首图的主题行（id + forum thread id），
+// 供后台补抓协程使用。
+func (s *Store) ThreadsWithoutThumb() ([]Thread, error) {
+	rows, err := s.db.Query(`SELECT id, thread_id FROM thread WHERE COALESCE(thumb_url,'')=''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Thread
+	for rows.Next() {
+		var t Thread
+		if err := rows.Scan(&t.ID, &t.ForumThreadID); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -458,7 +520,7 @@ func (s *Store) AddPost(p *Post) (int64, error) {
 }
 
 func (s *Store) ListPosts() ([]Post, error) {
-	rows, err := s.db.Query(`SELECT p.id,p.thread_id,p.post_id,p.floor_no,p.title,p.post_url,p.hosts,p.dir,p.dir_name,p.forum,p.mark,p.status,p.created_at,p.downloaded_at,
+	rows, err := s.db.Query(`SELECT p.id,p.thread_id,p.post_id,p.floor_no,p.title,p.post_url,p.hosts,p.dir,p.dir_name,p.forum,p.mark,p.pv_img_id,p.status,p.created_at,p.downloaded_at,
 		COALESCE(SUM(CASE WHEN i.state='done' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN i.state='error' THEN 1 ELSE 0 END),0),
 		COUNT(i.id)
@@ -471,7 +533,7 @@ func (s *Store) ListPosts() ([]Post, error) {
 	var out []Post
 	for rows.Next() {
 		var p Post
-		if err := rows.Scan(&p.ID, &p.ForumThreadID, &p.ForumPostID, &p.FloorNo, &p.Title, &p.PostURL, &p.Hosts, &p.Dir, &p.CustomName, &p.Forum, &p.Mark, &p.State, &p.CreatedAt, &p.DownloadedAt,
+		if err := rows.Scan(&p.ID, &p.ForumThreadID, &p.ForumPostID, &p.FloorNo, &p.Title, &p.PostURL, &p.Hosts, &p.Dir, &p.CustomName, &p.Forum, &p.Mark, &p.PvImgID, &p.State, &p.CreatedAt, &p.DownloadedAt,
 			&p.Done, &p.Failed, &p.Total); err != nil {
 			return nil, err
 		}
@@ -480,10 +542,31 @@ func (s *Store) ListPosts() ([]Post, error) {
 	return out, rows.Err()
 }
 
+// ThreadPostIDs 返回某个论坛主题下"已经加入 Download"的楼层（论坛 post id）。
+// 楼层选择器用它给已选过的楼层打对勾。
+func (s *Store) ThreadPostIDs(forumThreadID int64) map[int64]bool {
+	out := map[int64]bool{}
+	if forumThreadID == 0 {
+		return out
+	}
+	rows, err := s.db.Query(`SELECT post_id FROM post WHERE thread_id=?`, forumThreadID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil && id != 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 func (s *Store) GetPost(rowID int64) (*Post, error) {
 	var p Post
-	err := s.db.QueryRow(`SELECT id,thread_id,post_id,floor_no,title,post_url,hosts,dir,dir_name,forum,mark,status,created_at,downloaded_at FROM post WHERE id=?`, rowID).
-		Scan(&p.ID, &p.ForumThreadID, &p.ForumPostID, &p.FloorNo, &p.Title, &p.PostURL, &p.Hosts, &p.Dir, &p.CustomName, &p.Forum, &p.Mark, &p.State, &p.CreatedAt, &p.DownloadedAt)
+	err := s.db.QueryRow(`SELECT id,thread_id,post_id,floor_no,title,post_url,hosts,dir,dir_name,forum,mark,pv_img_id,status,created_at,downloaded_at FROM post WHERE id=?`, rowID).
+		Scan(&p.ID, &p.ForumThreadID, &p.ForumPostID, &p.FloorNo, &p.Title, &p.PostURL, &p.Hosts, &p.Dir, &p.CustomName, &p.Forum, &p.Mark, &p.PvImgID, &p.State, &p.CreatedAt, &p.DownloadedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -559,6 +642,14 @@ func (s *Store) SetThreadMark(rowID int64, mark string) error {
 	return err
 }
 
+// SetPostPreviewImage 记住列表预览列给这个条目选中的图片（0 = 恢复默认首图）。
+// 图床缩略图过期时用户随机换过一张，选择要跟着条目走，重开程序还是那张。
+func (s *Store) SetPostPreviewImage(rowID, imageID int64) error {
+	_, err := s.db.Exec(`UPDATE post SET pv_img_id=? WHERE id=?`, imageID, rowID)
+	return err
+}
+
+// SetPostStatus 更新条目状态
 func (s *Store) SetPostStatus(rowID int64, status string) error {
 	dl := ""
 	if status == "done" {
@@ -824,8 +915,9 @@ func (s *Store) RebaseImagePaths(postRowID int64, dir string) int {
 func (s *Store) ResetDownloading() {
 	s.db.Exec(`UPDATE image SET state='pending' WHERE state='downloading'`)
 	// paused is real progress - keep it across restarts; only downloading
-	// (an interrupted run) is reset so no post looks stuck
-	s.db.Exec(`UPDATE post SET status='ready' WHERE status='downloading'`)
+	// (an interrupted run) and queued (waiting for a concurrency slot when the
+	// app was closed) are reset so no post looks stuck
+	s.db.Exec(`UPDATE post SET status='ready' WHERE status IN ('downloading','queued')`)
 }
 
 // ---------- key-value settings (login cookies etc.) ----------
@@ -985,6 +1077,6 @@ func (s *Store) ImportPosts(postsData, imagesData []byte) (int, error) {
 	}
 	// 与启动时的 ResetDownloading 一致：中断态不保留，paused 是真实进度保留
 	s.db.Exec(`UPDATE image SET state='pending' WHERE state='downloading'`)
-	s.db.Exec(`UPDATE post SET status='ready' WHERE status='downloading'`)
+	s.db.Exec(`UPDATE post SET status='ready' WHERE status IN ('downloading','queued')`)
 	return n, nil
 }

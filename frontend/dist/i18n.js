@@ -67,7 +67,12 @@
     '保存到': 'Saved to',
 
     // ===== 状态 =====
+    '连接超时 (秒)': 'Connect timeout (s)',
+    '超时 (秒)': 'Timeout (s)',
+    '连接/首包超时，以及下载中多久没收到数据就放弃（不是整张图的总时长）':
+      'Timeout for connect/first byte, and how long without receiving data before giving up (not the total time for the whole image).',
     '未开始': 'Not started',
+    '队列中': 'Queued',
     '下载中': 'Downloading',
     '已暂停': 'Paused',
     '已完成': 'Done',
@@ -87,7 +92,6 @@
     // ===== 列表操作 / 右键菜单 =====
     '查看楼层 / 选图': 'View posts / pick images',
     '重命名': 'Rename',
-    '更改下载目录': 'Change download folder',
     '打开文件夹': 'Open folder',
     '在浏览器打开': 'Open in browser',
     '复制': 'Copy',
@@ -291,7 +295,7 @@
     '每次添加时跳转': 'Jump on add',
     '论坛 vr: 按钮添加成功后，把本程序窗口提到最前': 'Forum vr: bring this window to the front after the vr: button adds a link',
     '添加后播放提示音': 'Play sound on add',
-    '论坛 vr: 按钮添加成功后响一声，与下面的完成提示音是同一个声音': 'Forum vr: beep after the vr: button adds a link; same sound as the completion chime below',
+    '论坛 vr: 按钮添加成功后响一声（上行双音，与下面的完成提示音不同）': 'Forum vr: beep after the vr: button adds a link (rising two-tone, different from the finish ding below)',
     '文件处理': 'Files',
     '已存在图片': 'Existing images',
     '跳过（推荐，用于续传）': 'Skip (recommended, keeps resumes working)',
@@ -402,8 +406,12 @@
     '最小化到任务栏继续': 'Minimize to taskbar and continue',
     '强制退出': 'Force quit',
     '需要人机验证': 'Human check required',
-    '该图床要求确认真人身份才能继续。点“打开验证窗口”，在里面点完确认后关闭窗口，之前失败的图片会自动重新下载。':
-      'This host requires a human check. Click “Open verify window”, confirm inside, then close it — failed images download again automatically.',
+    '该图床要求确认真人身份才能继续。点“打开验证窗口”，在里面点完确认后关闭窗口，之前失败的图片会自动重新下载。列出多个域名时要逐个验证，全部通过后提示条才会消失。':
+      'This host requires a human check. Click “Open verify window”, confirm inside, then close it — failed images download again automatically. When several hosts are listed, verify them one by one; the banner goes away once all are cleared.',
+    '全部依次验证': 'Verify all',
+    '已开始批量验证：在每个窗口里点完“确认是人类”即可，窗口会自动关闭并打开下一个':
+      'Batched verification started: just confirm the human check in each window — it closes itself and the next one opens automatically.',
+    '当前没有需要人机验证的域名': 'No host needs a human check right now',
     '打开验证窗口': 'Open verify window',
     '稍后': 'Later',
     '已打开验证窗口：点完“确认是人类”后关闭窗口即可':

@@ -10,8 +10,20 @@ export function BeepDone() {
   return window['go']['main']['App']['BeepDone']();
 }
 
+export function CancelChallengeBatch() {
+  return window['go']['main']['App']['CancelChallengeBatch']();
+}
+
+export function ChallengeHosts() {
+  return window['go']['main']['App']['ChallengeHosts']();
+}
+
 export function ClearFloorCache(arg1) {
   return window['go']['main']['App']['ClearFloorCache'](arg1);
+}
+
+export function ClearLogs() {
+  return window['go']['main']['App']['ClearLogs']();
 }
 
 export function ClearPosts(arg1) {
@@ -162,6 +174,10 @@ export function OpenBrowser(arg1) {
   return window['go']['main']['App']['OpenBrowser'](arg1);
 }
 
+export function OpenChallengeAll() {
+  return window['go']['main']['App']['OpenChallengeAll']();
+}
+
 export function OpenChallengeWindow(arg1, arg2) {
   return window['go']['main']['App']['OpenChallengeWindow'](arg1, arg2);
 }
@@ -198,6 +214,14 @@ export function Quit() {
   return window['go']['main']['App']['Quit']();
 }
 
+export function RandomFloorThumb(arg1, arg2) {
+  return window['go']['main']['App']['RandomFloorThumb'](arg1, arg2);
+}
+
+export function RandomPostPreview(arg1) {
+  return window['go']['main']['App']['RandomPostPreview'](arg1);
+}
+
 export function RefreshPosts(arg1) {
   return window['go']['main']['App']['RefreshPosts'](arg1);
 }
@@ -208,6 +232,10 @@ export function RenamePost(arg1, arg2) {
 
 export function RenameThread(arg1, arg2) {
   return window['go']['main']['App']['RenameThread'](arg1, arg2);
+}
+
+export function RequestFloorTexts(arg1, arg2) {
+  return window['go']['main']['App']['RequestFloorTexts'](arg1, arg2);
 }
 
 export function RetryFailed(arg1) {
@@ -236,10 +264,6 @@ export function SetExtBridge(arg1, arg2) {
 
 export function SetHostsDir(arg1, arg2) {
   return window['go']['main']['App']['SetHostsDir'](arg1, arg2);
-}
-
-export function SetPostDir(arg1, arg2) {
-  return window['go']['main']['App']['SetPostDir'](arg1, arg2);
 }
 
 export function SetUILang(arg1) {
@@ -272,6 +296,10 @@ export function ThreadDir(arg1) {
 
 export function Version() {
   return window['go']['main']['App']['Version']();
+}
+
+export function WarmFloorThumbs(arg1, arg2) {
+  return window['go']['main']['App']['WarmFloorThumbs'](arg1, arg2);
 }
 
 export function WriteClipboard(arg1) {
